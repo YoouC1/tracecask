@@ -1,0 +1,200 @@
+namespace tracecask
+
+@derive(std.Json)
+pub struct SearchHit {
+    pub id: i64 = 0,
+    pub score: f64 = 0.0,
+    pub snippet: str = "",
+    pub field: str = "",
+}
+
+pub struct RankedTrace {
+    pub trace: Trace,
+    pub hit: SearchHit,
+}
+
+priv struct SearchField {
+    name: str,
+    text: str,
+    lower: str,
+    weight: f64,
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 95u8
+}
+
+/// 0..~1.1 relevance of one query term against already-lowercased text:
+/// exact substring beats word-boundary substring beats ordered subsequence.
+pub fn score_term(term: str, text_lc: str) -> f64 {
+    if term.len() == 0 || text_lc.len() == 0 {
+        return 0.0
+    }
+    match (try text_lc.find(term)) {
+        .Ok(pos) => {
+            let boundary: bool = pos == 0u64 || !is_word_byte(text_lc.byte(pos - 1u64))
+            if boundary { return 1.1 } else { return 1.0 }
+        }
+        .Err(_) => (),
+    }
+    let ti: u64 = 0u64
+    let ci: u64 = 0u64
+    let first: i64 = -1
+    let last: i64 = -1
+    while ci < text_lc.len() && ti < term.len() {
+        if text_lc.byte(ci) == term.byte(ti) {
+            if first < 0 {
+                first = ci.to_i64()
+            }
+            last = ci.to_i64()
+            ti += 1u64
+        }
+        ci += 1u64
+    }
+    if ti < term.len() {
+        return 0.0
+    }
+    let span: f64 = (last - first + 1i64).to_f64()
+    if span <= 0.0 {
+        return 0.0
+    }
+    let density: f64 = term.len().to_f64() / span
+    0.35 + 0.35 * density
+}
+
+priv fn query_terms(query: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lower: str = std.text.lower(query.trim())
+    for part in lower.split(" ") {
+        let p: str = part.trim().clone()
+        if p.len() > 0 && !out.contains(p.clone()) {
+            out.push(p)
+        }
+    }
+    out
+}
+
+priv fn make_snippet(text: str, terms: Vec<str>) -> str {
+    let flat: str = text.replace("\n", " ").replace("\r", " ").replace("\t", " ").trim().clone()
+    let n: u64 = flat.len()
+    if n == 0 {
+        return ""
+    }
+    if n <= 140u64 {
+        return flat
+    }
+    let lower: str = std.text.lower(flat)
+    let pos: i64 = -1
+    for term in terms {
+        if pos < 0 {
+            match (try lower.find(term)) {
+                .Ok(p) => pos = p.to_i64(),
+                .Err(_) => (),
+            }
+        }
+    }
+    let center: u64 = if pos < 0 { 0u64 } else { pos.to_u64() }
+    let start0: u64 = if center > 60u64 { center - 60u64 } else { 0u64 }
+    let start: u64 = flat.floor_char_boundary(start0)
+    let end0: u64 = std.num.min<u64>(n, start + 140u64)
+    let end: u64 = flat.floor_char_boundary(end0)
+    let out: str = std.text.with_capacity(150u64)
+    if start > 0u64 { out.push("…") }
+    out.push(flat[start..end])
+    if end < n { out.push("…") }
+    out.clone()
+}
+
+priv fn add_field(mut fields: Vec<SearchField>, name: str, text: str, weight: f64) {
+    if text.len() == 0 {
+        return
+    }
+    fields.push(SearchField {
+        name: name.clone(),
+        text: text.clone(),
+        lower: std.text.lower(text),
+        weight,
+    })
+}
+
+/// Scores one trace against a fuzzy query across model, provider, session,
+/// source, prompt, response, and tool-call names. Returns `None` if any query
+/// term has no match.
+pub fn search_trace(trace: Trace, query: str) -> Option<SearchHit> {
+    let terms: Vec<str> = query_terms(query)
+    if terms.len() == 0 {
+        return .None
+    }
+    let fields: Vec<SearchField> = []
+    add_field(mut fields, "model", trace.model, 3.0)
+    add_field(mut fields, "provider", trace.provider, 2.0)
+    add_field(mut fields, "session_id", trace.session_id, 2.5)
+    add_field(mut fields, "source", trace.source, 1.8)
+    add_field(mut fields, "prompt", request_prompt_text(trace.request_body), 1.5)
+    add_field(mut fields, "response", response_output_text(trace.response_body, trace.is_stream), 1.2)
+    add_field(mut fields, "tools", tool_call_names(trace.request_body, trace.response_body), 1.4)
+    if fields.len() == 0 {
+        return .None
+    }
+    let total: f64 = 0.0
+    let best_weighted: f64 = 0.0
+    let best_text: str = ""
+    let best_name: str = ""
+    for term in terms {
+        let term_best: f64 = 0.0
+        let idx: u64 = 0u64
+        while idx < fields.len() {
+            let f: SearchField = fields[idx].clone()
+            let s: f64 = score_term(term, f.lower)
+            let weighted: f64 = s * f.weight
+            if weighted > term_best {
+                term_best = weighted
+                if weighted > best_weighted {
+                    best_weighted = weighted
+                    best_text = f.text
+                    best_name = f.name
+                }
+            }
+            idx += 1u64
+        }
+        if term_best <= 0.0 {
+            return .None
+        }
+        total += term_best
+    }
+    let terms_for_snippet: Vec<str> = query_terms(query)
+    .Some(SearchHit {
+        id: trace.id,
+        score: total,
+        snippet: make_snippet(best_text, terms_for_snippet),
+        field: best_name,
+    })
+}
+
+/// Ranks candidate traces by relevance, breaking ties by newer id.
+pub fn rank_traces(traces: Vec<Trace>, query: str) -> Vec<RankedTrace> {
+    let out: Vec<RankedTrace> = []
+    for t in traces {
+        match search_trace(t, query) {
+            .Some(hit) => out.push(RankedTrace { trace: t.clone(), hit }),
+            .None => (),
+        }
+    }
+    out.sort_by(|a: RankedTrace, b: RankedTrace| -> std.Ordering {
+        if a.hit.score > b.hit.score {
+            std.Ordering.Less
+        } else if a.hit.score < b.hit.score {
+            std.Ordering.Greater
+        } else if a.trace.id > b.trace.id {
+            std.Ordering.Less
+        } else if a.trace.id < b.trace.id {
+            std.Ordering.Greater
+        } else {
+            std.Ordering.Equal
+        }
+    })
+    out
+}

@@ -1,0 +1,593 @@
+namespace tracecask
+
+// Shared JSON and text extraction helpers used by diff, replay, importers, and fuzzy search.
+
+pub fn jx_parse(body: str) -> Option<std.json.Value> {
+    match (try std.json.decode_value_bytes(body, 128u64)) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+pub fn jx_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys[i] == key {
+                    return .Some(values[i].clone())
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+pub fn jx_str(v: std.json.Value, key: str) -> str {
+    match jx_get(v, key) {
+        .Some(x) => match x {
+            .Str { value } => value.clone(),
+            _ => "",
+        },
+        .None => "",
+    }
+}
+
+pub fn jx_u64(v: std.json.Value, key: str) -> u64 {
+    match jx_get(v, key) {
+        .Some(x) => match x {
+            .Number { value } => std.num.parse_u64(value.text) ?? 0u64,
+            .Str { value } => std.num.parse_u64(value) ?? 0u64,
+            _ => 0u64,
+        },
+        .None => 0u64,
+    }
+}
+
+pub fn jx_bool(v: std.json.Value, key: str) -> bool {
+    match jx_get(v, key) {
+        .Some(x) => match x {
+            .Bool { value } => value,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+pub fn jx_string_value(s: str) -> str {
+    std.text.show(std.json.Value.Str { value: s.clone() })
+}
+
+pub fn jx_number_value(text: str) -> str {
+    std.text.show(std.json.Value.Number { value: std.json.Number { text: text.clone() } })
+}
+
+/// Renders a JSON `content` value (string or list of content blocks) as text.
+pub fn content_blocks_text(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        .List { items } => {
+            let out: str = std.text.with_capacity(256u64)
+            let n: u64 = items.len()
+            for i in 0..n {
+                let block: std.json.Value = items[i].clone()
+                let ty: str = jx_str(block, "type")
+                if ty == "text" || ty == "input_text" || ty == "output_text" {
+                    let t: str = jx_str(block, "text")
+                    if t.len() > 0 {
+                        if out.len() > 0 { out.push("\n") }
+                        out.push(t)
+                    }
+                } else if ty == "thinking" {
+                    let t: str = if jx_str(block, "thinking").len() > 0 { jx_str(block, "thinking") } else { jx_str(block, "text") }
+                    if t.len() > 0 {
+                        if out.len() > 0 { out.push("\n") }
+                        out.push(t)
+                    }
+                } else if ty == "tool_use" {
+                    let name: str = jx_str(block, "name")
+                    if out.len() > 0 { out.push("\n") }
+                    out.push("tool_call ")
+                    out.push(name)
+                    match jx_get(block, "input") {
+                        .Some(inp) => {
+                            out.push(" ")
+                            out.push(std.text.show(inp))
+                        }
+                        .None => (),
+                    }
+                } else if ty == "tool_result" {
+                    match jx_get(block, "content") {
+                        .Some(c) => {
+                            let t: str = content_blocks_text(c)
+                            if t.len() > 0 {
+                                if out.len() > 0 { out.push("\n") }
+                                out.push(t)
+                            }
+                        }
+                        .None => (),
+                    }
+                } else if ty == "image" {
+                    if out.len() > 0 { out.push("\n") }
+                    out.push("[image]")
+                } else {
+                    if out.len() > 0 { out.push("\n") }
+                    out.push(std.text.show(block))
+                }
+            }
+            out
+        }
+        .Object { .. } => std.text.show(v),
+        .Number { value } => value.text.clone(),
+        .Bool { value } => if value { "true" } else { "false" },
+        _ => "",
+    }
+}
+
+/// Normalized prompt messages text from a captured request body.
+pub fn request_prompt_text(request_body: str) -> str {
+    if request_body.len() == 0 {
+        return ""
+    }
+    let root: std.json.Value = match jx_parse(request_body) {
+        .Some(r) => r,
+        .None => return request_body.clone(),
+    }
+    let out: str = std.text.with_capacity(512u64)
+    match jx_get(root, "system") {
+        .Some(sys) => {
+            let t: str = content_blocks_text(sys)
+            if t.len() > 0 {
+                out.push("system: ")
+                out.push(t)
+                out.push("\n")
+            }
+        }
+        .None => (),
+    }
+    match jx_get(root, "messages") {
+        .Some(msgs) => match msgs {
+            .List { items } => {
+                let n: u64 = items.len()
+                for i in 0..n {
+                    let m: std.json.Value = items[i].clone()
+                    let role: str = if jx_str(m, "role").len() > 0 { jx_str(m, "role") } else { "user" }
+                    let text: str = match jx_get(m, "content") {
+                        .Some(c) => content_blocks_text(c),
+                        .None => jx_str(m, "text"),
+                    }
+                    out.push(role)
+                    out.push(": ")
+                    out.push(text)
+                    out.push("\n")
+                }
+            }
+            _ => (),
+        },
+        .None => {
+            match jx_get(root, "input") {
+                .Some(inp) => {
+                    let t: str = content_blocks_text(inp)
+                    if t.len() > 0 {
+                        out.push("user: ")
+                        out.push(t)
+                        out.push("\n")
+                    }
+                }
+                .None => match jx_get(root, "prompt") {
+                    .Some(p) => {
+                        let t: str = content_blocks_text(p)
+                        if t.len() > 0 {
+                            out.push("user: ")
+                            out.push(t)
+                            out.push("\n")
+                        }
+                    }
+                    .None => (),
+                },
+            }
+        },
+    }
+    out.trim().clone()
+}
+
+priv fn append_tool_calls_from(mut out: str, v: std.json.Value) {
+    match jx_get(v, "tool_calls") {
+        .Some(tcs) => match tcs {
+            .List { items } => {
+                let n: u64 = items.len()
+                for i in 0..n {
+                    let tc: std.json.Value = items[i].clone()
+                    let name: str = match jx_get(tc, "function") {
+                        .Some(f) => jx_str(f, "name"),
+                        .None => jx_str(tc, "name"),
+                    }
+                    if name.len() > 0 {
+                        if out.len() > 0 { out.push("\n") }
+                        out.push("tool_call ")
+                        out.push(name)
+                        let args: str = match jx_get(tc, "function") {
+                            .Some(f) => jx_str(f, "arguments"),
+                            .None => jx_str(tc, "arguments"),
+                        }
+                        if args.len() > 0 {
+                            out.push(" ")
+                            out.push(args)
+                        }
+                    }
+                }
+            }
+            _ => (),
+        },
+        .None => (),
+    }
+}
+
+priv fn append_choice_output(mut out: str, msg: std.json.Value) {
+    let reasoning: str = jx_str(msg, "reasoning_content")
+    if reasoning.len() > 0 {
+        if out.len() > 0 { out.push("\n") }
+        out.push(reasoning)
+    }
+    match jx_get(msg, "content") {
+        .Some(c) => {
+            let t: str = content_blocks_text(c)
+            if t.len() > 0 {
+                if out.len() > 0 { out.push("\n") }
+                out.push(t)
+            }
+        }
+        .None => (),
+    }
+    append_tool_calls_from(mut out, msg)
+}
+
+priv fn append_delta_output(mut out: str, d: std.json.Value) {
+    let reasoning: str = jx_str(d, "reasoning_content")
+    if reasoning.len() > 0 {
+        out.push(reasoning)
+    }
+    match jx_get(d, "content") {
+        .Some(c) => match c {
+            .Str { value } => out.push(value),
+            _ => {
+                let t: str = content_blocks_text(c)
+                out.push(t)
+            },
+        },
+        .None => (),
+    }
+    match jx_get(d, "tool_calls") {
+        .Some(tcs) => match tcs {
+            .List { items } => {
+                let n: u64 = items.len()
+                for i in 0..n {
+                    let tc: std.json.Value = items[i].clone()
+                    let name: str = match jx_get(tc, "function") {
+                        .Some(f) => jx_str(f, "name"),
+                        .None => jx_str(tc, "name"),
+                    }
+                    if name.len() > 0 {
+                        if out.len() > 0 { out.push("\n") }
+                        out.push("tool_call ")
+                        out.push(name)
+                    }
+                }
+            }
+            _ => (),
+        },
+        .None => (),
+    }
+}
+
+/// Normalized response output text from a captured response body (JSON or SSE).
+pub fn response_output_text(response_body: str, is_stream: bool) -> str {
+    if response_body.len() == 0 {
+        return ""
+    }
+    if is_stream || response_body.contains("data:") {
+        let out: str = std.text.with_capacity(512u64)
+        for line in response_body.lines() {
+            let trimmed: str = line.trim()
+            if !trimmed.starts_with("data:") {
+                continue
+            }
+            let payload: str = trimmed[5..].trim()
+            if payload.len() == 0 || payload == "[DONE]" {
+                continue
+            }
+            let root: std.json.Value = match jx_parse(payload) {
+                .Some(r) => r,
+                .None => continue,
+            }
+            match jx_get(root, "choices") {
+                .Some(chs) => match chs {
+                    .List { items } => {
+                        if items.len() > 0 {
+                            let choice: std.json.Value = items[0].clone()
+                            match jx_get(choice, "delta") {
+                                .Some(d) => append_delta_output(mut out, d),
+                                .None => (),
+                            }
+                            match jx_get(choice, "message") {
+                                .Some(m) => append_choice_output(mut out, m),
+                                .None => (),
+                            }
+                            let txt: str = jx_str(choice, "text")
+                            if txt.len() > 0 {
+                                out.push(txt)
+                            }
+                        }
+                    }
+                    _ => (),
+                },
+                .None => {
+                    let ty: str = jx_str(root, "type")
+                    if ty == "content_block_delta" {
+                        match jx_get(root, "delta") {
+                            .Some(d) => {
+                                let t: str = jx_str(d, "text")
+                                if t.len() > 0 { out.push(t) }
+                            }
+                            .None => (),
+                        }
+                    } else if ty == "content_block_start" {
+                        match jx_get(root, "content_block") {
+                            .Some(cb) => {
+                                let t: str = jx_str(cb, "text")
+                                if t.len() > 0 { out.push(t) }
+                                if jx_str(cb, "type") == "tool_use" {
+                                    if out.len() > 0 { out.push("\n") }
+                                    out.push("tool_call ")
+                                    out.push(jx_str(cb, "name"))
+                                }
+                            }
+                            .None => (),
+                        }
+                    } else if ty == "message_start" {
+                        match jx_get(root, "message") {
+                            .Some(msg) => match jx_get(msg, "content") {
+                                .Some(c) => {
+                                    let t: str = content_blocks_text(c)
+                                    if t.len() > 0 {
+                                        if out.len() > 0 { out.push("\n") }
+                                        out.push(t)
+                                    }
+                                }
+                                .None => (),
+                            },
+                            .None => (),
+                        }
+                    } else if ty == "response.output_text.delta" {
+                        let d: str = jx_str(root, "delta")
+                        if d.len() > 0 { out.push(d) }
+                    } else if ty == "response.output_item.done" {
+                        match jx_get(root, "item") {
+                            .Some(item) => {
+                                let t: str = content_blocks_text(item)
+                                if t.len() > 0 {
+                                    if out.len() > 0 { out.push("\n") }
+                                    out.push(t)
+                                }
+                                if jx_str(item, "type") == "function_call" {
+                                    if out.len() > 0 { out.push("\n") }
+                                    out.push("tool_call ")
+                                    out.push(jx_str(item, "name"))
+                                }
+                            }
+                            .None => (),
+                        }
+                    }
+                },
+            }
+        }
+        let res: str = out.trim().clone()
+        if res.len() > 0 { return res }
+        return response_body.clone()
+    }
+    let root: std.json.Value = match jx_parse(response_body) {
+        .Some(r) => r,
+        .None => return response_body.clone(),
+    };
+    let out: str = std.text.with_capacity(512u64)
+    match jx_get(root, "choices") {
+        .Some(chs) => match chs {
+            .List { items } => {
+                if items.len() > 0 {
+                    let choice: std.json.Value = items[0].clone()
+                    match jx_get(choice, "message") {
+                        .Some(m) => append_choice_output(mut out, m),
+                        .None => {
+                            let txt: str = jx_str(choice, "text")
+                            if txt.len() > 0 { out.push(txt) }
+                        },
+                    }
+                }
+            }
+            _ => (),
+        },
+        .None => {
+            match jx_get(root, "content") {
+                .Some(c) => {
+                    let t: str = content_blocks_text(c)
+                    out.push(t)
+                }
+                .None => match jx_get(root, "output_text") {
+                    .Some(t) => out.push(content_blocks_text(t)),
+                    .None => match jx_get(root, "output") {
+                        .Some(o) => {
+                            let t: str = content_blocks_text(o)
+                            if t.len() > 0 {
+                                out.push(t)
+                            } else {
+                                match o {
+                                    .List { items } => {
+                                        let n: u64 = items.len()
+                                        for i in 0..n {
+                                            let item: std.json.Value = items[i].clone()
+                                            if jx_str(item, "type") == "function_call" {
+                                                if out.len() > 0 { out.push("\n") }
+                                                out.push("tool_call ")
+                                                out.push(jx_str(item, "name"))
+                                            } else {
+                                                let t2: str = content_blocks_text(item)
+                                                if t2.len() > 0 {
+                                                    if out.len() > 0 { out.push("\n") }
+                                                    out.push(t2)
+                                                }
+                                            }
+                                        }
+                                    }
+                                    _ => (),
+                                }
+                            }
+                        }
+                        .None => (),
+                    },
+                },
+            }
+        },
+    }
+    if out.trim().len() == 0 {
+        let err_msg: str = match jx_get(root, "error") {
+            .Some(e) => jx_str(e, "message"),
+            .None => "",
+        };
+        if err_msg.len() > 0 {
+            return err_msg
+        }
+        return response_body.clone()
+    }
+    out.trim().clone()
+}
+
+priv fn append_tool_name(mut out: str, name: str) {
+    if name.len() > 0 {
+        if out.len() > 0 { out.push(" ") }
+        out.push(name)
+    }
+}
+
+/// Names of tools referenced by the request (definitions + tool_use blocks) and response.
+pub fn tool_call_names(request_body: str, response_body: str) -> str {
+    let out: str = std.text.with_capacity(128u64)
+    match jx_parse(request_body) {
+        .Some(root) => {
+            match jx_get(root, "tools") {
+                .Some(tools) => match tools {
+                    .List { items } => {
+                        let n: u64 = items.len()
+                        for i in 0..n {
+                            let t: std.json.Value = items[i].clone()
+                            let name: str = match jx_get(t, "function") {
+                                .Some(f) => jx_str(f, "name"),
+                                .None => jx_str(t, "name"),
+                            }
+                            append_tool_name(mut out, name)
+                        }
+                    }
+                    _ => (),
+                },
+                .None => (),
+            }
+            match jx_get(root, "messages") {
+                .Some(msgs) => match msgs {
+                    .List { items } => {
+                        let n: u64 = items.len()
+                        for i in 0..n {
+                            let m: std.json.Value = items[i].clone()
+                            match jx_get(m, "content") {
+                                .Some(c) => match c {
+                                    .List { items: blocks } => {
+                                        let bn: u64 = blocks.len()
+                                        for j in 0..bn {
+                                            let b: std.json.Value = blocks[j].clone()
+                                            if jx_str(b, "type") == "tool_use" {
+                                                append_tool_name(mut out, jx_str(b, "name"))
+                                            }
+                                        }
+                                    }
+                                    _ => (),
+                                },
+                                .None => (),
+                            }
+                        }
+                    }
+                    _ => (),
+                },
+                .None => (),
+            }
+        }
+        .None => (),
+    }
+    match jx_parse(response_body) {
+        .Some(root) => {
+            match jx_get(root, "choices") {
+                .Some(chs) => match chs {
+                    .List { items } => {
+                        if items.len() > 0 {
+                            let choice: std.json.Value = items[0].clone()
+                            match jx_get(choice, "message") {
+                                .Some(m) => {
+                                    match jx_get(m, "tool_calls") {
+                                        .Some(tcs) => match tcs {
+                                            .List { items: calls } => {
+                                                let cn: u64 = calls.len()
+                                                for i in 0..cn {
+                                                    let tc: std.json.Value = calls[i].clone()
+                                                    let name: str = match jx_get(tc, "function") {
+                                                        .Some(f) => jx_str(f, "name"),
+                                                        .None => jx_str(tc, "name"),
+                                                    }
+                                                    append_tool_name(mut out, name)
+                                                }
+                                            }
+                                            _ => (),
+                                        },
+                                        .None => (),
+                                    }
+                                }
+                                .None => (),
+                            }
+                        }
+                    }
+                    _ => (),
+                },
+                .None => (),
+            }
+            match jx_get(root, "content") {
+                .Some(c) => match c {
+                    .List { items } => {
+                        let n: u64 = items.len()
+                        for i in 0..n {
+                            let b: std.json.Value = items[i].clone()
+                            if jx_str(b, "type") == "tool_use" {
+                                append_tool_name(mut out, jx_str(b, "name"))
+                            }
+                        }
+                    }
+                    _ => (),
+                },
+                .None => (),
+            }
+            match jx_get(root, "output") {
+                .Some(o) => match o {
+                    .List { items } => {
+                        let n: u64 = items.len()
+                        for i in 0..n {
+                            let b: std.json.Value = items[i].clone()
+                            if jx_str(b, "type") == "function_call" {
+                                append_tool_name(mut out, jx_str(b, "name"))
+                            }
+                        }
+                    }
+                    _ => (),
+                },
+                .None => (),
+            }
+        }
+        .None => (),
+    }
+    out.trim().clone()
+}

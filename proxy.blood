@@ -423,6 +423,8 @@ pub const ROUTE_PROXY_RESPONSES: u32 = 12u32
 pub const ROUTE_PROXY_MODELS: u32 = 13u32
 pub const ROUTE_PROXY_MESSAGES: u32 = 14u32
 pub const ROUTE_TRACE_DELETE: u32 = 15u32
+pub const ROUTE_DIFF: u32 = 16u32
+pub const ROUTE_REPLAY: u32 = 17u32
 
 pub fn budget_exceeded_json() -> str {
     r#"{"error":{"type":"tracecask_budget_exceeded","message":"Daily USD budget exceeded","guardrail":"daily_usd_budget"}}"#
@@ -629,12 +631,68 @@ pub fn publish_saved(db_path: str, t: Trace) -> Option<Trace> needs { std.sys.Fs
     }
 }
 
-priv fn api_list(db_path: str, limit: u64, offset: u64, q: str, provider: str, model: str) -> http.Response needs { std.sys.Fs } {
+pub struct ListQueryParams {
+    pub q: str = "",
+    pub provider: str = "",
+    pub model: str = "",
+    pub source: str = "",
+    pub fuzzy: bool = false,
+}
+
+priv fn api_list(db_path: str, limit: u64, offset: u64, params: ListQueryParams) -> http.Response needs { std.sys.Fs } {
+    let q: str = params.q.clone()
+    let provider: str = params.provider.clone()
+    let model: str = params.model.clone()
+    let source: str = params.source.clone()
+    let fuzzy: bool = params.fuzzy
     let db = match (try open_db(db_path)) {
         .Ok(d) => d,
         .Err(_) => return json_resp(500u16, error_body_json("storage_error", "Could not open trace database")),
     }
-    let rows = match (try list_traces(mut db, QueryFilter { limit, offset, q: q.clone(), provider: provider.clone(), model: model.clone() })) {
+    if fuzzy && q.trim().len() > 0 {
+        let candidates = match (try list_traces(mut db, QueryFilter { limit: 1000u64, offset: 0u64, q: "", provider: provider.clone(), model: model.clone(), source: source.clone() })) {
+            .Ok(v) => v,
+            .Err(_) => {
+                close_db(move db)
+                return json_resp(500u16, error_body_json("storage_error", "Could not list traces"))
+            }
+        }
+        let count: i64 = match (try count_traces(mut db)) {
+            .Ok(v) => v,
+            .Err(_) => {
+                close_db(move db)
+                return json_resp(500u16, error_body_json("storage_error", "Could not count traces"))
+            }
+        }
+        close_db(move db)
+        let ranked = rank_traces(candidates, q)
+        let matched: i64 = ranked.len().to_i64()
+        let traces: Vec<Trace> = []
+        let snippets: Vec<str> = []
+        let scores: Vec<f64> = []
+        let fields: Vec<str> = []
+        let begin: u64 = std.num.min<u64>(offset, ranked.len())
+        let end: u64 = std.num.min<u64>(ranked.len(), begin + std.num.min<u64>(limit, 1000u64))
+        for i in begin..end {
+            traces.push(ranked[i].trace.clone())
+            snippets.push(ranked[i].hit.snippet.clone())
+            scores.push(ranked[i].hit.score)
+            fields.push(ranked[i].hit.field.clone())
+        }
+        let env = TracesEnvelope {
+            traces,
+            count,
+            limit: limit.to_i64(),
+            offset: offset.to_i64(),
+            fuzzy: true,
+            snippets,
+            scores,
+            fields,
+            matched,
+        }
+        return json_resp(200u16, std.json.encode(env))
+    }
+    let rows = match (try list_traces(mut db, QueryFilter { limit, offset, q: q.clone(), provider: provider.clone(), model: model.clone(), source: source.clone() })) {
         .Ok(v) => v,
         .Err(_) => {
             close_db(move db)
@@ -651,6 +709,232 @@ priv fn api_list(db_path: str, limit: u64, offset: u64, q: str, provider: str, m
     close_db(move db)
     let env = TracesEnvelope { traces: rows, count, limit: limit.to_i64(), offset: offset.to_i64() }
     json_resp(200u16, std.json.encode(env))
+}
+
+priv fn api_diff(db_path: str, left_id: i64, right_id: i64) -> http.Response needs { std.sys.Fs } {
+    if left_id < 0i64 || right_id < 0i64 {
+        return json_resp(400u16, error_body_json("bad_request", "left and right trace ids are required"))
+    }
+    let db = match (try open_db(db_path)) {
+        .Ok(d) => d,
+        .Err(_) => return json_resp(500u16, error_body_json("storage_error", "Could not open trace database")),
+    }
+    let left_opt: Option<Trace> = match (try get_trace(mut db, left_id)) {
+        .Ok(v) => v,
+        .Err(_) => {
+            close_db(move db)
+            return json_resp(500u16, error_body_json("storage_error", "Could not read trace"))
+        }
+    }
+    let right_opt: Option<Trace> = match (try get_trace(mut db, right_id)) {
+        .Ok(v) => v,
+        .Err(_) => {
+            close_db(move db)
+            return json_resp(500u16, error_body_json("storage_error", "Could not read trace"))
+        }
+    }
+    close_db(move db)
+    let left: Trace = match left_opt {
+        .Some(t) => t,
+        .None => return json_resp(404u16, error_body_json("not_found", "Left trace not found")),
+    }
+    let right: Trace = match right_opt {
+        .Some(t) => t,
+        .None => return json_resp(404u16, error_body_json("not_found", "Right trace not found")),
+    }
+    let payload: DiffPayload = build_diff_payload(left, right)
+    json_resp(200u16, std.json.encode(payload))
+}
+
+priv fn api_replay(db_path: str, id: i64, body_text: str, openai_up: str, anthropic_up: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.SseHub, http.Client } {
+    let db = match (try open_db(db_path)) {
+        .Ok(d) => d,
+        .Err(_) => return json_resp(500u16, error_body_json("storage_error", "Could not open trace database")),
+    }
+    let orig_opt: Option<Trace> = match (try get_trace(mut db, id)) {
+        .Ok(v) => v,
+        .Err(_) => {
+            close_db(move db)
+            return json_resp(500u16, error_body_json("storage_error", "Could not read trace"))
+        }
+    }
+    close_db(move db)
+    let original: Trace = match orig_opt {
+        .Some(t) => t,
+        .None => return json_resp(404u16, error_body_json("not_found", "Trace not found")),
+    }
+    let ov: ReplayOverrides = parse_replay_overrides(body_text)
+    let provider: str = if original.provider == "anthropic" { "anthropic" } else { "openai" }
+    let endpoint: str = if original.endpoint.len() > 0 {
+        original.endpoint.clone()
+    } else if provider == "anthropic" {
+        "/v1/messages"
+    } else {
+        "/v1/chat/completions"
+    }
+    let model_override: str = if ov.has_model { ov.model.clone() } else { "" }
+    let upstream_override: str = ov.upstream.clone()
+    let api_key_in: str = ov.api_key.clone()
+    let replay_body: str = build_replay_request_body(original.request_body, ov, provider)
+    let gate: Option<(BudgetState, bool)> = load_gate(db_path)
+    let (budget, redaction_on) = match gate {
+        .Some(pair) => pair,
+        .None => return json_resp(500u16, error_body_json("storage_error", "Could not open trace database")),
+    }
+    if budget.exceeded {
+        let blocked_model: str = if model_override.len() > 0 { model_override.clone() } else { original.model.clone() }
+        let blocked = Trace {
+            provider: provider.clone(),
+            model: blocked_model,
+            endpoint: endpoint.clone(),
+            method: "POST",
+            status_code: 429i64,
+            cost_usd: "0.000000",
+            cost_micro_usd: 0i64,
+            session_id: original.session_id.clone(),
+            request_headers_json: replay_headers_json(provider, api_key_in.len() > 0),
+            request_body: redact_payload(redaction_on, replay_body),
+            response_headers_json: "{}",
+            response_body: "",
+            error_message: "Daily USD budget exceeded",
+            parent_trace_id: original.id,
+            source: "replay",
+            external_id: "",
+        }
+        let _ = publish_saved(db_path, blocked)
+        return json_resp(429u16, budget_exceeded_json())
+    }
+    let upstream_base: str = upstream_override
+    if upstream_base.len() == 0 {
+        let env_name: str = if provider == "anthropic" { "TRACECASK_ANTHROPIC_UPSTREAM" } else { "TRACECASK_OPENAI_UPSTREAM" }
+        match std.sys.Env.var(env_name) {
+            .Some(v) => {
+                if v.len() > 0 {
+                    upstream_base = v.clone()
+                }
+            }
+            .None => (),
+        }
+    }
+    if upstream_base.len() == 0 {
+        upstream_base = if provider == "anthropic" { anthropic_up.clone() } else { openai_up.clone() }
+    }
+    if upstream_base.len() == 0 {
+        upstream_base = default_upstream(provider)
+    }
+    let url: str = build_upstream_url(upstream_base, endpoint, "")
+    let api_key: str = api_key_in
+    if api_key.len() == 0 {
+        let key_env: str = if provider == "anthropic" { "ANTHROPIC_API_KEY" } else { "OPENAI_API_KEY" }
+        match std.sys.Env.var(key_env) {
+            .Some(v) => api_key = v,
+            .None => (),
+        }
+    }
+    let used_key: bool = api_key.len() > 0
+    let req0: http.ClientRequest = http.ClientRequest.post(url).with_json_body(replay_body).with_timeout(http.ClientTimeout { total_ms: 60_000u64 })
+    if used_key {
+        if provider == "anthropic" {
+            match (try req0.headers.set("x-api-key", api_key)) {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+            match (try req0.headers.set("anthropic-version", "2023-06-01")) {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+        } else {
+            match (try req0.headers.set("Authorization", "Bearer ${api_key}")) {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+        }
+    }
+    let red_req_body: str = redact_payload(redaction_on, replay_body)
+    let started_ns: u64 = std.perf.now_ns()
+    let exec_res: Result<http.ClientResponse, http.ClientError> = try http.Client.execute(req0)
+    match exec_res {
+        .Ok(resp) => {
+            let now_ns: u64 = std.perf.now_ns()
+            let elapsed_ns: u64 = if now_ns >= started_ns { now_ns - started_ns } else { 0u64 }
+            let lat_raw: u64 = (elapsed_ns + 999_999u64) / 1_000_000u64
+            let latency: i64 = if lat_raw < 1u64 { 1i64 } else { lat_raw.to_i64() }
+            let raw_body: [u8] = resp.body.view_of()
+            let body: str = std.text.from_utf8_lossy(raw_body)
+            let ct: str = resp.headers.get("content-type") ?? ""
+            let sse: bool = is_sse_content_type(ct)
+            let usage: UsageInfo = if sse && body.contains("data:") {
+                extract_usage_from_sse(body, provider)
+            } else {
+                extract_usage_from_json(body, provider)
+            }
+            let model_used: str = if usage.model.len() > 0 {
+                usage.model.clone()
+            } else if model_override.len() > 0 {
+                model_override.clone()
+            } else {
+                original.model.clone()
+            }
+            let cost: CostEstimate = calculate_cost(model_used, usage.input_tokens, usage.output_tokens, usage.cached_tokens)
+            let saved_trace = Trace {
+                provider: provider.clone(),
+                model: model_used,
+                endpoint: endpoint.clone(),
+                method: "POST",
+                status_code: resp.status.to_i64(),
+                is_stream: sse || usage.is_stream,
+                ttft_ms: latency,
+                latency_ms: latency,
+                input_tokens: usage.input_tokens.to_i64(),
+                output_tokens: usage.output_tokens.to_i64(),
+                cached_tokens: usage.cached_tokens.to_i64(),
+                cost_micro_usd: cost.micro_usd,
+                cost_usd: cost.cost_usd.clone(),
+                session_id: original.session_id.clone(),
+                request_headers_json: replay_headers_json(provider, used_key),
+                request_body: red_req_body,
+                response_headers_json: client_headers_json(resp.headers),
+                response_body: redact_payload(redaction_on, body),
+                error_message: "",
+                parent_trace_id: original.id,
+                source: "replay",
+                external_id: "",
+            }
+            match publish_saved(db_path, saved_trace) {
+                .Some(saved) => json_resp(201u16, std.json.encode(saved)),
+                .None => json_resp(500u16, error_body_json("storage_error", "Could not save replay trace")),
+            }
+        }
+        .Err(err) => {
+            let now_ns: u64 = std.perf.now_ns()
+            let elapsed_ns: u64 = if now_ns >= started_ns { now_ns - started_ns } else { 0u64 }
+            let lat_raw: u64 = (elapsed_ns + 999_999u64) / 1_000_000u64
+            let latency: i64 = if lat_raw < 1u64 { 1i64 } else { lat_raw.to_i64() }
+            let desc: str = http.ClientError.describe(err)
+            let model_failed: str = if model_override.len() > 0 { model_override.clone() } else { original.model.clone() }
+            let failed_trace = Trace {
+                provider: provider.clone(),
+                model: model_failed,
+                endpoint: endpoint.clone(),
+                method: "POST",
+                status_code: 502i64,
+                ttft_ms: latency,
+                latency_ms: latency,
+                cost_usd: "0.000000",
+                session_id: original.session_id.clone(),
+                request_headers_json: replay_headers_json(provider, used_key),
+                request_body: red_req_body,
+                response_headers_json: "{}",
+                response_body: "",
+                error_message: redact_payload(redaction_on, "replay upstream error: ${desc}"),
+                parent_trace_id: original.id,
+                source: "replay",
+                external_id: "",
+            }
+            let _ = publish_saved(db_path, failed_trace)
+            json_resp(502u16, error_body_json("replay_failed", desc))
+        },
+    }
 }
 
 priv fn api_get(db_path: str, id: i64) -> http.Response needs { std.sys.Fs } {
@@ -817,7 +1101,7 @@ priv fn drop_flights(move flights: std.sync.Mutex<Vec<FlightState>>) {
     let _items = std.sync.Mutex.into_inner<Vec<FlightState>>(move flights)
 }
 
-pub layer TraceCaskService(cfg: ServerConfig): http.Exchange needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.SseHub } {
+pub layer TraceCaskService(cfg: ServerConfig): http.Exchange needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.SseHub, http.Client } {
     let flights: std.sync.Mutex<Vec<FlightState>> = std.sync.Mutex.new<Vec<FlightState>>([])
     let next_id: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(1u64)
     defer drop_flights(move flights)
@@ -827,6 +1111,8 @@ pub layer TraceCaskService(cfg: ServerConfig): http.Exchange needs { std.sys.Fs,
         b.add(http.Method.Get, "/api/health", ROUTE_HEALTH)?
         b.add(http.Method.Get, "/api/traces", ROUTE_TRACES)?
         b.add(http.Method.Get, "/api/traces/{id}", ROUTE_TRACE_DETAIL)?
+        b.add(http.Method.Post, "/api/traces/{id}/replay", ROUTE_REPLAY)?
+        b.add(http.Method.Get, "/api/diff", ROUTE_DIFF)?
         b.add(http.Method.Delete, "/api/traces", ROUTE_TRACES_DELETE)?
         b.add(http.Method.Delete, "/api/traces/{id}", ROUTE_TRACE_DELETE)?
         b.add(http.Method.Get, "/api/stats", ROUTE_STATS)?
@@ -851,7 +1137,16 @@ pub layer TraceCaskService(cfg: ServerConfig): http.Exchange needs { std.sys.Fs,
                 let q: str = query_param(query, "q")
                 let provider: str = query_param(query, "provider")
                 let model: str = query_param(query, "model")
-                http.Outcome.Reply(api_list(cfg.db_path, limit, offset, q, provider, model))
+                let source: str = query_param(query, "source")
+                let fuzzy_raw: str = query_param(query, "fuzzy")
+                let fuzzy: bool = fuzzy_raw == "1" || fuzzy_raw == "true"
+                http.Outcome.Reply(api_list(cfg.db_path, limit, offset, ListQueryParams {
+                    q: q.clone(),
+                    provider: provider.clone(),
+                    model: model.clone(),
+                    source: source.clone(),
+                    fuzzy,
+                }))
             }
             ROUTE_TRACE_DETAIL => {
                 let id_str: str = req.param(0) ?? ""
@@ -860,6 +1155,22 @@ pub layer TraceCaskService(cfg: ServerConfig): http.Exchange needs { std.sys.Fs,
                     http.Outcome.Reply(json_resp(400u16, error_body_json("bad_request", "Invalid trace id")))
                 } else {
                     http.Outcome.Reply(api_get(cfg.db_path, id))
+                }
+            }
+            ROUTE_DIFF => {
+                let query: str = std.text.from_utf8_lossy(req.query())
+                let left: i64 = std.num.parse_i64(query_param(query, "left")) ?? -1i64
+                let right: i64 = std.num.parse_i64(query_param(query, "right")) ?? -1i64
+                http.Outcome.Reply(api_diff(cfg.db_path, left, right))
+            }
+            ROUTE_REPLAY => {
+                let id_str: str = req.param(0) ?? ""
+                let id: i64 = std.num.parse_i64(id_str) ?? -1i64
+                let body_text: str = std.text.from_utf8_lossy(req.body_bytes())
+                if id < 0i64 {
+                    http.Outcome.Reply(json_resp(400u16, error_body_json("bad_request", "Invalid trace id")))
+                } else {
+                    http.Outcome.Reply(api_replay(cfg.db_path, id, body_text, cfg.openai_upstream, cfg.anthropic_upstream))
                 }
             }
             ROUTE_TRACES_DELETE => http.Outcome.Reply(api_clear(cfg.db_path)),

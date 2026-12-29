@@ -1,0 +1,54 @@
+namespace tracecask
+
+test "store: additive migration upgrades legacy schema and preserves data" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer close_db(move db)
+        let old_schema = "CREATE TABLE traces (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at_ms INTEGER NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, endpoint TEXT NOT NULL, method TEXT NOT NULL, status_code INTEGER NOT NULL, is_stream INTEGER NOT NULL, ttft_ms INTEGER NOT NULL, latency_ms INTEGER NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, cached_tokens INTEGER NOT NULL, cost_micro_usd INTEGER NOT NULL, cost_usd TEXT NOT NULL, session_id TEXT NOT NULL, request_headers_json TEXT NOT NULL, request_body TEXT NOT NULL, response_headers_json TEXT NOT NULL, response_body TEXT NOT NULL, error_message TEXT NOT NULL);"
+        let _ = db.exec(old_schema)?
+        let _ = db.exec("INSERT INTO traces (created_at_ms, provider, model, endpoint, method, status_code, is_stream, ttft_ms, latency_ms, input_tokens, output_tokens, cached_tokens, cost_micro_usd, cost_usd, session_id, request_headers_json, request_body, response_headers_json, response_body, error_message) VALUES (1, 'openai', 'gpt-4o', '/v1/chat/completions', 'POST', 200, 0, 1, 2, 3, 4, 5, 6, '0.000006', '', '{}', '{}', '{}', '{}', '')")?
+        let legacy_id: i64 = 1
+        ensure_schema(mut db)?
+        let legacy = get_trace(mut db, legacy_id)?
+        match legacy {
+            .Some(t) => {
+                assert t.parent_trace_id == 0
+                assert t.source == ""
+                assert t.external_id == ""
+            }
+            .None => assert false,
+        }
+        let parent_id = insert_trace(mut db, Trace {
+            provider: "openai",
+            model: "gpt-4o-mini",
+            endpoint: "/v1/chat/completions",
+            method: "POST",
+            status_code: 200,
+            request_body: "{}",
+            response_body: "{}",
+            parent_trace_id: legacy_id,
+            source: "replay",
+            external_id: "ext-1",
+        })?
+        let child = get_trace(mut db, parent_id)?
+        match child {
+            .Some(t) => {
+                assert t.parent_trace_id == legacy_id
+                assert t.source == "replay"
+                assert t.external_id == "ext-1"
+            }
+            .None => assert false,
+        }
+        let found = find_trace_by_external(mut db, "replay", "ext-1")?
+        match found {
+            .Some(id) => assert id == parent_id,
+            .None => assert false,
+        }
+        let missing = find_trace_by_external(mut db, "replay", "missing")?
+        assert missing is .None
+        let by_source = list_traces(mut db, QueryFilter { source: "replay" })?
+        assert by_source.len() == 1
+        let by_parent = list_traces(mut db, QueryFilter { limit: 10u64 })?
+        assert by_parent.len() == 2
+    }
+}

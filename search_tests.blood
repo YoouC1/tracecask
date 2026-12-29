@@ -1,0 +1,106 @@
+namespace tracecask
+
+priv fn search_trace_fixture(id: i64, model: str, provider: str, session: str, req: str, resp: str) -> Trace {
+    Trace {
+        id,
+        provider: provider.clone(),
+        model: model.clone(),
+        endpoint: "/v1/chat/completions",
+        method: "POST",
+        status_code: 200,
+        session_id: session.clone(),
+        request_body: req.clone(),
+        response_body: resp.clone(),
+        source: "proxied",
+    }
+}
+
+test "search: term scoring favors boundary substrings over fuzz" {
+    let exact = score_term("gpt", "gpt-4o-mini")
+    let boundary = score_term("mini", "gpt-4o-mini")
+    let sub = score_term("gpt4o", "gpt-4o-mini")
+    assert exact > 1.0
+    assert boundary > 1.0
+    assert sub > 0.0 && sub < 1.0
+    assert score_term("zzz", "gpt-4o-mini") == 0.0
+}
+
+test "search: ranks model matches above prompt matches and returns snippets" {
+    let a = search_trace_fixture(
+        1,
+        "gpt-4o",
+        "openai",
+        "sess-a",
+        r#"{"messages":[{"role":"user","content":"plain question"}]}"#,
+        r#"{"choices":[{"message":{"content":"plain answer"}}]}"#,
+    )
+    let b = search_trace_fixture(
+        2,
+        "claude-sonnet-4-5",
+        "anthropic",
+        "sess-b",
+        r#"{"messages":[{"role":"user","content":"please explain exact decimal accounting for token spend"}]}"#,
+        r#"{"content":[{"type":"text","text":"Decimals matter"}]}"#,
+    )
+    let c = search_trace_fixture(
+        3,
+        "gpt-4o-mini",
+        "openai",
+        "sess-c",
+        r#"{"messages":[{"role":"user","content":"use the web search tool"}]}"#,
+        r#"{"choices":[{"message":{"tool_calls":[{"function":{"name":"web_search","arguments":"{}"}}]}}]}"#,
+    )
+    let traces: Vec<Trace> = []
+    traces.push(a)
+    traces.push(b)
+    traces.push(c.clone())
+    let ranked = rank_traces(traces, "gpt")
+    assert ranked.len() == 2
+    assert ranked[0].trace.id == 3
+    assert ranked[0].hit.score > 0.0
+    assert ranked[0].hit.field == "model"
+    assert ranked[0].hit.snippet.contains("gpt-4o-mini")
+    assert ranked[1].trace.id == 1
+
+    let traces2: Vec<Trace> = []
+    traces2.push(search_trace_fixture(1, "gpt-4o", "openai", "s1", r#"{"messages":[{"role":"user","content":"describe decentralized systems"}]}"#, r#"{"choices":[{"message":{"content":"ok"}}]}"#))
+    traces2.push(search_trace_fixture(2, "gpt-4o", "openai", "s2", r#"{"messages":[{"role":"user","content":"hello"}]}"#, r#"{"choices":[{"message":{"content":"a decentralized response"}}]}"#))
+    let ranked2 = rank_traces(traces2, "decentralized")
+    assert ranked2.len() == 2
+    assert ranked2[0].trace.id == 1
+    assert ranked2[0].hit.field == "prompt"
+    assert ranked2[0].hit.snippet.contains("decentralized")
+    assert ranked2[1].hit.field == "response"
+
+    let tool_match = search_trace(c, "web_search")
+    assert tool_match is .Some(_)
+    match tool_match {
+        .Some(h) => {
+            assert h.field == "tools"
+            assert h.snippet.contains("web_search")
+        }
+        .None => assert false,
+    }
+
+    let none = search_trace(c, "nonexistenttermxyz")
+    assert none is .None
+}
+
+test "search: fuzzy subsequence matches with lower score than exact" {
+    let t = search_trace_fixture(
+        9,
+        "gpt-4o-mini",
+        "openai",
+        "sess-z",
+        r#"{"messages":[{"role":"user","content":"banana split"}]}"#,
+        r#"{"choices":[{"message":{"content":"ok"}}]}"#,
+    )
+    let exact = search_trace(t, "banana")
+    let fuzzy = search_trace(t, "bnn")
+    assert exact is .Some(_)
+    assert fuzzy is .Some(_)
+    match (exact, fuzzy) {
+        (.Some(e), .Some(f)) => assert e.score > f.score,
+        _ => assert false,
+    }
+}

@@ -1,0 +1,2 @@
+{"type":"user","uuid":"u-1","sessionId":"fixture-claude-session","timestamp":"2026-01-02T03:04:05.000Z","message":{"role":"user","content":"Explain why exact decimal costs matter. Token sk-claude-secret-1234567890"}}
+{"type":"assistant","uuid":"a-1","sessionId":"fixture-claude-session","timestamp":"2026-01-02T03:04:06.000Z","message":{"id":"msg_fixture_1","model":"claude-sonnet-4-5","role":"assistant","content":[{"type":"text","text":"Exact decimals avoid drift across micro-dollar totals."}],"usage":{"input_tokens":1000,"output_tokens":500,"cache_read_input_tokens":200}}}

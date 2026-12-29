@@ -1,0 +1,85 @@
+namespace tracecask
+
+test "replay: overrides rewrite model, temperature, max_tokens, system and messages" {
+    let original = r#"{"model":"gpt-4o","stream":false,"temperature":0.2,"messages":[{"role":"user","content":"old prompt"}]}"#
+    let ov = parse_replay_overrides(r#"{"model":"gpt-4o-mini","temperature":0.7,"max_tokens":64,"system_prompt":"Be brief.","messages":[{"role":"user","content":"new prompt"}]}"#)
+    assert ov.has_model && ov.model == "gpt-4o-mini"
+    assert ov.has_temperature && ov.temperature == "0.7"
+    assert ov.has_max_tokens && ov.max_tokens == "64"
+    assert ov.has_system_prompt && ov.system_prompt == "Be brief."
+    assert ov.has_messages
+    let body = build_replay_request_body(original, ov, "openai")
+    let root = jx_parse(body)
+    assert root is .Some(_)
+    match root {
+        .Some(r) => {
+            assert jx_str(r, "model") == "gpt-4o-mini"
+            assert jx_str(r, "system") == ""
+            match jx_get(r, "temperature") {
+                .Some(v) => match v {
+                    .Number { value } => assert value.text == "0.7",
+                    _ => assert false,
+                },
+                .None => assert false,
+            }
+            match jx_get(r, "max_tokens") {
+                .Some(v) => match v {
+                    .Number { value } => assert value.text == "64",
+                    _ => assert false,
+                },
+                .None => assert false,
+            }
+            match jx_get(r, "messages") {
+                .Some(msgs) => {
+                    let req = request_prompt_text(r#"{"messages":[]}"#)
+                    let _ = req
+                    let shown = std.text.show(msgs)
+                    assert shown.contains("Be brief.")
+                    assert shown.contains("new prompt")
+                    assert !shown.contains("old prompt")
+                }
+                .None => assert false,
+            }
+            match jx_get(r, "stream") {
+                .Some(v) => match v {
+                    .Bool { value } => assert value == false,
+                    _ => assert false,
+                },
+                .None => assert false,
+            }
+        }
+        .None => assert false,
+    }
+}
+
+test "replay: anthropic system override goes to top-level and headers stay redacted" {
+    let original = r#"{"model":"claude-sonnet-4-5","max_tokens":128,"messages":[{"role":"user","content":"hello"}]}"#
+    let ov = parse_replay_overrides(r#"{"system_prompt":"Only JSON.","api_key":"sk-replay-secret-1234567890"}"#)
+    assert ov.api_key == "sk-replay-secret-1234567890"
+    let body = build_replay_request_body(original, ov, "anthropic")
+    let root = jx_parse(body)
+    match root {
+        .Some(r) => {
+            assert jx_str(r, "system") == "Only JSON."
+            assert !std.text.show(r).contains("sk-replay-secret")
+        }
+        .None => assert false,
+    }
+    let headers = replay_headers_json("anthropic", true)
+    assert headers.contains("[REDACTED]")
+    assert !headers.contains("sk-replay-secret")
+    assert !headers.contains("sk-replay-secret-1234567890")
+    let plain = replay_headers_json("openai", false)
+    assert !plain.contains("REDACTED")
+}
+
+test "replay: missing override fields stay unset" {
+    let ov = parse_replay_overrides("{}")
+    assert !ov.has_model && !ov.has_temperature && !ov.has_max_tokens && !ov.has_system_prompt && !ov.has_messages
+    let body = build_replay_request_body(r#"{"model":"gpt-4o","messages":[]}"#, ov, "openai")
+    let root = jx_parse(body)
+    match root {
+        .Some(r) => assert jx_str(r, "model") == "gpt-4o",
+        .None => assert false,
+    }
+}

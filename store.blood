@@ -1,6 +1,6 @@
 namespace tracecask
 
-pub const TRACE_COLUMNS: str = "id, created_at_ms, provider, model, endpoint, method, status_code, is_stream, ttft_ms, latency_ms, input_tokens, output_tokens, cached_tokens, cost_micro_usd, cost_usd, session_id, request_headers_json, request_body, response_headers_json, response_body, error_message"
+pub const TRACE_COLUMNS: str = "id, created_at_ms, provider, model, endpoint, method, status_code, is_stream, ttft_ms, latency_ms, input_tokens, output_tokens, cached_tokens, cost_micro_usd, cost_usd, session_id, request_headers_json, request_body, response_headers_json, response_body, error_message, parent_trace_id, source, external_id"
 
 @derive(std.Json)
 pub struct Trace {
@@ -25,6 +25,9 @@ pub struct Trace {
     pub response_headers_json: str = "{}",
     pub response_body: str = "",
     pub error_message: str = "",
+    pub parent_trace_id: i64 = 0,
+    pub source: str = "",
+    pub external_id: str = "",
 }
 
 pub struct QueryFilter {
@@ -33,6 +36,7 @@ pub struct QueryFilter {
     pub q: str = "",
     pub provider: str = "",
     pub model: str = "",
+    pub source: str = "",
 }
 
 @derive(std.Json)
@@ -87,7 +91,7 @@ pub struct BudgetState {
     pub exceeded: bool = false,
 }
 
-priv const SCHEMA_SQL: str = "CREATE TABLE IF NOT EXISTS traces (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at_ms INTEGER NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, endpoint TEXT NOT NULL, method TEXT NOT NULL, status_code INTEGER NOT NULL, is_stream INTEGER NOT NULL, ttft_ms INTEGER NOT NULL, latency_ms INTEGER NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, cached_tokens INTEGER NOT NULL, cost_micro_usd INTEGER NOT NULL, cost_usd TEXT NOT NULL, session_id TEXT NOT NULL, request_headers_json TEXT NOT NULL, request_body TEXT NOT NULL, response_headers_json TEXT NOT NULL, response_body TEXT NOT NULL, error_message TEXT NOT NULL); CREATE INDEX IF NOT EXISTS idx_traces_created ON traces(created_at_ms DESC); CREATE INDEX IF NOT EXISTS idx_traces_provider ON traces(provider); CREATE INDEX IF NOT EXISTS idx_traces_model ON traces(model); CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+priv const SCHEMA_SQL: str = "CREATE TABLE IF NOT EXISTS traces (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at_ms INTEGER NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, endpoint TEXT NOT NULL, method TEXT NOT NULL, status_code INTEGER NOT NULL, is_stream INTEGER NOT NULL, ttft_ms INTEGER NOT NULL, latency_ms INTEGER NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, cached_tokens INTEGER NOT NULL, cost_micro_usd INTEGER NOT NULL, cost_usd TEXT NOT NULL, session_id TEXT NOT NULL, request_headers_json TEXT NOT NULL, request_body TEXT NOT NULL, response_headers_json TEXT NOT NULL, response_body TEXT NOT NULL, error_message TEXT NOT NULL, parent_trace_id INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL DEFAULT '', external_id TEXT NOT NULL DEFAULT ''); CREATE INDEX IF NOT EXISTS idx_traces_created ON traces(created_at_ms DESC); CREATE INDEX IF NOT EXISTS idx_traces_provider ON traces(provider); CREATE INDEX IF NOT EXISTS idx_traces_model ON traces(model); CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
 
 pub fn now_ms() -> i64 needs { std.sys.Clock } {
     std.time.wall_ns() / 1_000_000i64
@@ -106,8 +110,35 @@ pub fn today_start_ms() -> i64 needs { std.sys.Clock } {
     (day_start_local - offset_s) * 1000i64
 }
 
+priv fn trace_column_exists(mut db: bsqlite.Database, column: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("PRAGMA table_info(traces)")?
+    for i in 0..rows.len() {
+        if cell_str(rows, i, 1) == column {
+            return true
+        }
+    }
+    false
+}
+
+/// Safe additive migration for existing databases: adds `parent_trace_id`,
+/// `source`, and `external_id` when an older schema is missing them.
+pub fn migrate_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !(trace_column_exists(mut db, "parent_trace_id")?) {
+        let _ = db.exec("ALTER TABLE traces ADD COLUMN parent_trace_id INTEGER NOT NULL DEFAULT 0")?
+    }
+    if !(trace_column_exists(mut db, "source")?) {
+        let _ = db.exec("ALTER TABLE traces ADD COLUMN source TEXT NOT NULL DEFAULT ''")?
+    }
+    if !(trace_column_exists(mut db, "external_id")?) {
+        let _ = db.exec("ALTER TABLE traces ADD COLUMN external_id TEXT NOT NULL DEFAULT ''")?
+    }
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_traces_parent ON traces(parent_trace_id)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_traces_external ON traces(source, external_id)")?
+}
+
 pub fn ensure_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     let _ = db.exec(SCHEMA_SQL)?
+    migrate_schema(mut db)?
     let defaults: Vec<(str, str)> = [
         ("daily_budget_micro_usd", "10000000"),
         ("budget_enabled", "0"),
@@ -197,6 +228,9 @@ priv fn row_to_trace(rs: bsqlite.RowSet, i: u64) -> Trace {
         response_headers_json: cell_str(rs, i, 18),
         response_body: cell_str(rs, i, 19),
         error_message: cell_str(rs, i, 20),
+        parent_trace_id: cell_i64(rs, i, 21),
+        source: cell_str(rs, i, 22),
+        external_id: cell_str(rs, i, 23),
     }
 }
 
@@ -223,8 +257,11 @@ pub fn insert_trace(mut db: bsqlite.Database, trace: Trace) -> i64 needs { std.s
         bsqlite.OwnedVal.text(trace.response_headers_json),
         bsqlite.OwnedVal.text(trace.response_body),
         bsqlite.OwnedVal.text(trace.error_message),
+        bsqlite.OwnedVal.Int(trace.parent_trace_id),
+        bsqlite.OwnedVal.text(trace.source),
+        bsqlite.OwnedVal.text(trace.external_id),
     ]
-    let sql: str = "INSERT INTO traces (created_at_ms, provider, model, endpoint, method, status_code, is_stream, ttft_ms, latency_ms, input_tokens, output_tokens, cached_tokens, cost_micro_usd, cost_usd, session_id, request_headers_json, request_body, response_headers_json, response_body, error_message) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    let sql: str = "INSERT INTO traces (created_at_ms, provider, model, endpoint, method, status_code, is_stream, ttft_ms, latency_ms, input_tokens, output_tokens, cached_tokens, cost_micro_usd, cost_usd, session_id, request_headers_json, request_body, response_headers_json, response_body, error_message, parent_trace_id, source, external_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     let _ = db.exec_params(sql, params.view_of())?
     db.last_insert_rowid()
 }
@@ -254,6 +291,11 @@ pub fn list_traces(mut db: bsqlite.Database, filter: QueryFilter) -> Vec<Trace> 
         sql.push(" model = ?")
         params.push(bsqlite.OwnedVal.text(filter.model))
     }
+    if filter.source.len() > 0 {
+        if has_where { sql.push(" AND") } else { sql.push(" WHERE"); has_where = true }
+        sql.push(" source = ?")
+        params.push(bsqlite.OwnedVal.text(filter.source))
+    }
     if filter.q.len() > 0 {
         if has_where { sql.push(" AND") } else { sql.push(" WHERE") }
         sql.push(" (model LIKE ? OR provider LIKE ? OR endpoint LIKE ? OR request_body LIKE ? OR response_body LIKE ? OR session_id LIKE ?)")
@@ -275,6 +317,15 @@ pub fn list_traces(mut db: bsqlite.Database, filter: QueryFilter) -> Vec<Trace> 
         out.push(row_to_trace(rows, i))
     }
     out
+}
+
+pub fn find_trace_by_external(mut db: bsqlite.Database, source: str, external_id: str) -> Option<i64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(source), bsqlite.OwnedVal.text(external_id)]
+    let rows = db.query_params("SELECT id FROM traces WHERE source = ? AND external_id = ? LIMIT 1", params.view_of())?
+    if rows.len() == 0 {
+        return .None
+    }
+    .Some(cell_i64(rows, 0, 0))
 }
 
 pub fn count_traces(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {

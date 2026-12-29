@@ -1,0 +1,269 @@
+namespace tracecask
+
+@derive(std.Json)
+pub struct DiffLine {
+    pub kind: str = "equal",
+    pub text: str = "",
+    pub left_no: i64 = 0,
+    pub right_no: i64 = 0,
+}
+
+@derive(std.Json)
+pub struct DiffHunk {
+    pub left_start: i64 = 0,
+    pub left_count: i64 = 0,
+    pub right_start: i64 = 0,
+    pub right_count: i64 = 0,
+    pub added: i64 = 0,
+    pub removed: i64 = 0,
+    pub lines: Vec<DiffLine> = [],
+}
+
+@derive(std.Json)
+pub struct DiffPayload {
+    pub left_id: i64 = 0,
+    pub right_id: i64 = 0,
+    pub left_model: str = "",
+    pub right_model: str = "",
+    pub left_provider: str = "",
+    pub right_provider: str = "",
+    pub model_changed: bool = false,
+    pub provider_changed: bool = false,
+    pub status_changed: bool = false,
+    pub left_status: i64 = 0,
+    pub right_status: i64 = 0,
+    pub left_ttft_ms: i64 = 0,
+    pub right_ttft_ms: i64 = 0,
+    pub ttft_delta_ms: i64 = 0,
+    pub left_latency_ms: i64 = 0,
+    pub right_latency_ms: i64 = 0,
+    pub latency_delta_ms: i64 = 0,
+    pub left_input_tokens: i64 = 0,
+    pub right_input_tokens: i64 = 0,
+    pub input_tokens_delta: i64 = 0,
+    pub left_output_tokens: i64 = 0,
+    pub right_output_tokens: i64 = 0,
+    pub output_tokens_delta: i64 = 0,
+    pub left_cached_tokens: i64 = 0,
+    pub right_cached_tokens: i64 = 0,
+    pub cached_tokens_delta: i64 = 0,
+    pub left_cost_usd: str = "0.000000",
+    pub right_cost_usd: str = "0.000000",
+    pub left_cost_micro_usd: i64 = 0,
+    pub right_cost_micro_usd: i64 = 0,
+    pub cost_delta_micro_usd: i64 = 0,
+    pub cost_delta_usd: str = "0.000000",
+    pub prompt_identical: bool = false,
+    pub prompt_added: i64 = 0,
+    pub prompt_removed: i64 = 0,
+    pub prompt_hunks: Vec<DiffHunk> = [],
+    pub response_identical: bool = false,
+    pub response_added: i64 = 0,
+    pub response_removed: i64 = 0,
+    pub response_hunks: Vec<DiffHunk> = [],
+}
+
+/// Classic LCS line diff. Lines in `left` that are absent from `right` are
+/// `removed`, lines in `right` absent from `left` are `added`.
+pub fn diff_lines(left: str, right: str) -> Vec<DiffLine> {
+    let out: Vec<DiffLine> = []
+    let a: Vec<str> = if left.len() == 0 { Vec.new<str>() } else { left.split("\n") }
+    let b: Vec<str> = if right.len() == 0 { Vec.new<str>() } else { right.split("\n") }
+    let n: u64 = a.len()
+    let m: u64 = b.len()
+    if n == 0 && m == 0 {
+        return out
+    }
+    if n * m > 400_000u64 {
+        for x in 0..n {
+            out.push(DiffLine { kind: "removed", text: a[x].clone(), left_no: (x + 1u64).to_i64(), right_no: 0 })
+        }
+        for y in 0..m {
+            out.push(DiffLine { kind: "added", text: b[y].clone(), left_no: 0, right_no: (y + 1u64).to_i64() })
+        }
+        return out
+    }
+    let cols: u64 = m + 1u64
+    let total: u64 = (n + 1u64) * cols
+    let dp: Vec<u32> = Vec.filled<u32>(total, 0u32)
+    let i: u64 = n
+    while i > 0u64 {
+        i -= 1u64
+        let j: u64 = m
+        while j > 0u64 {
+            j -= 1u64
+            if a[i] == b[j] {
+                dp[i * cols + j] = dp[(i + 1u64) * cols + (j + 1u64)] + 1u32
+            } else {
+                let down_cell: u32 = dp[(i + 1u64) * cols + j]
+                let right_cell: u32 = dp[i * cols + (j + 1u64)]
+                dp[i * cols + j] = if down_cell >= right_cell { down_cell } else { right_cell }
+            }
+        }
+    }
+    let i2: u64 = 0u64
+    let j2: u64 = 0u64
+    let lno: i64 = 1
+    let rno: i64 = 1
+    while i2 < n && j2 < m {
+        if a[i2] == b[j2] {
+            out.push(DiffLine { kind: "equal", text: a[i2].clone(), left_no: lno, right_no: rno })
+            i2 += 1u64
+            j2 += 1u64
+            lno += 1i64
+            rno += 1i64
+        } else if dp[(i2 + 1u64) * cols + j2] >= dp[i2 * cols + (j2 + 1u64)] {
+            out.push(DiffLine { kind: "removed", text: a[i2].clone(), left_no: lno, right_no: 0 })
+            i2 += 1u64
+            lno += 1i64
+        } else {
+            out.push(DiffLine { kind: "added", text: b[j2].clone(), left_no: 0, right_no: rno })
+            j2 += 1u64
+            rno += 1i64
+        }
+    }
+    while i2 < n {
+        out.push(DiffLine { kind: "removed", text: a[i2].clone(), left_no: lno, right_no: 0 })
+        i2 += 1u64
+        lno += 1i64
+    }
+    while j2 < m {
+        out.push(DiffLine { kind: "added", text: b[j2].clone(), left_no: 0, right_no: rno })
+        j2 += 1u64
+        rno += 1i64
+    }
+    out
+}
+
+/// Groups diff lines into unified-style hunks with `context` equal lines around changes.
+pub fn build_hunks(lines: Vec<DiffLine>, context: u64) -> Vec<DiffHunk> {
+    let hunks: Vec<DiffHunk> = []
+    let total: u64 = lines.len()
+    if total == 0u64 {
+        return hunks
+    }
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    let k: u64 = 0u64
+    while k < total {
+        if lines[k].kind != "equal" {
+            let s0: u64 = if k > context { k - context } else { 0u64 }
+            let e0: u64 = std.num.min<u64>(total, k + context + 1u64)
+            if starts.len() == 0u64 || s0 > ends[ends.len() - 1u64] {
+                starts.push(s0)
+                ends.push(e0)
+            } else {
+                let last: u64 = ends.len() - 1u64
+                if e0 > ends[last] {
+                    ends[last] = e0
+                }
+            }
+        }
+        k += 1u64
+    }
+    for h in 0..starts.len() {
+        let s: u64 = starts[h]
+        let e: u64 = ends[h]
+        let hunk: DiffHunk = DiffHunk {}
+        let added: i64 = 0
+        let removed: i64 = 0
+        let left_first: i64 = 0
+        let right_first: i64 = 0
+        let left_count: i64 = 0
+        let right_count: i64 = 0
+        for p in s..e {
+            let ln: DiffLine = lines[p].clone()
+            if ln.kind == "added" {
+                added += 1i64
+                right_count += 1i64
+                if right_first == 0 { right_first = ln.right_no }
+            } else if ln.kind == "removed" {
+                removed += 1i64
+                left_count += 1i64
+                if left_first == 0 { left_first = ln.left_no }
+            } else {
+                left_count += 1i64
+                right_count += 1i64
+                if left_first == 0 { left_first = ln.left_no }
+                if right_first == 0 { right_first = ln.right_no }
+            }
+            hunk.lines.push(ln)
+        }
+        hunk.left_start = left_first
+        hunk.right_start = right_first
+        hunk.left_count = left_count
+        hunk.right_count = right_count
+        hunk.added = added
+        hunk.removed = removed
+        hunks.push(hunk)
+    }
+    hunks
+}
+
+priv fn count_kind(lines: Vec<DiffLine>, kind: str) -> i64 {
+    let n: i64 = 0
+    for l in lines {
+        if l.kind == kind {
+            n += 1i64
+        }
+    }
+    n
+}
+
+/// Builds the complete side-by-side diff payload for two traces, including exact
+/// decimal cost and metric deltas.
+pub fn build_diff_payload(left: Trace, right: Trace) -> DiffPayload {
+    let left_prompt: str = request_prompt_text(left.request_body)
+    let right_prompt: str = request_prompt_text(right.request_body)
+    let left_resp: str = response_output_text(left.response_body, left.is_stream)
+    let right_resp: str = response_output_text(right.response_body, right.is_stream)
+    let prompt_lines: Vec<DiffLine> = diff_lines(left_prompt, right_prompt)
+    let response_lines: Vec<DiffLine> = diff_lines(left_resp, right_resp)
+    let prompt_added: i64 = count_kind(prompt_lines, "added")
+    let prompt_removed: i64 = count_kind(prompt_lines, "removed")
+    let response_added: i64 = count_kind(response_lines, "added")
+    let response_removed: i64 = count_kind(response_lines, "removed")
+    let cost_delta_micro: i64 = right.cost_micro_usd - left.cost_micro_usd
+    DiffPayload {
+        left_id: left.id,
+        right_id: right.id,
+        left_model: left.model.clone(),
+        right_model: right.model.clone(),
+        left_provider: left.provider.clone(),
+        right_provider: right.provider.clone(),
+        model_changed: left.model != right.model,
+        provider_changed: left.provider != right.provider,
+        status_changed: left.status_code != right.status_code,
+        left_status: left.status_code,
+        right_status: right.status_code,
+        left_ttft_ms: left.ttft_ms,
+        right_ttft_ms: right.ttft_ms,
+        ttft_delta_ms: right.ttft_ms - left.ttft_ms,
+        left_latency_ms: left.latency_ms,
+        right_latency_ms: right.latency_ms,
+        latency_delta_ms: right.latency_ms - left.latency_ms,
+        left_input_tokens: left.input_tokens,
+        right_input_tokens: right.input_tokens,
+        input_tokens_delta: right.input_tokens - left.input_tokens,
+        left_output_tokens: left.output_tokens,
+        right_output_tokens: right.output_tokens,
+        output_tokens_delta: right.output_tokens - left.output_tokens,
+        left_cached_tokens: left.cached_tokens,
+        right_cached_tokens: right.cached_tokens,
+        cached_tokens_delta: right.cached_tokens - left.cached_tokens,
+        left_cost_usd: left.cost_usd.clone(),
+        right_cost_usd: right.cost_usd.clone(),
+        left_cost_micro_usd: left.cost_micro_usd,
+        right_cost_micro_usd: right.cost_micro_usd,
+        cost_delta_micro_usd: cost_delta_micro,
+        cost_delta_usd: micro_to_usd(cost_delta_micro),
+        prompt_identical: prompt_added == 0 && prompt_removed == 0,
+        prompt_added,
+        prompt_removed,
+        prompt_hunks: build_hunks(prompt_lines, 3u64),
+        response_identical: response_added == 0 && response_removed == 0,
+        response_added,
+        response_removed,
+        response_hunks: build_hunks(response_lines, 3u64),
+    }
+}

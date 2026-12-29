@@ -1,0 +1,99 @@
+namespace tracecask
+
+test "importer: claude-code jsonl import, exact cost, redaction and idempotency" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tracecask-claude")?
+        let base = tmp.keep()
+        let dir = std.path.join(base, "claude-projects")
+        std.sys.Fs.make_dir_all(dir)?
+        let fixture = "{\"type\":\"user\",\"uuid\":\"u1\",\"sessionId\":\"sess-claude-1\",\"timestamp\":\"2026-01-02T03:04:05.000Z\",\"message\":{\"role\":\"user\",\"content\":\"Explain decimals. key sk-secret-abcdef1234567\"}}\n{\"type\":\"assistant\",\"uuid\":\"a1\",\"sessionId\":\"sess-claude-1\",\"timestamp\":\"2026-01-02T03:04:06.000Z\",\"message\":{\"id\":\"msg_1\",\"model\":\"claude-sonnet-4-5\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Exact decimals avoid drift.\"}],\"usage\":{\"input_tokens\":1000,\"output_tokens\":500,\"cache_read_input_tokens\":200}}}\n"
+        std.sys.write_text(std.path.join(dir, "session.jsonl"), fixture)?
+        let db_path = std.path.join(base, "traces.db")
+        let sum1 = import_sessions("claude-code", dir, db_path, false)
+        assert sum1.ok
+        assert sum1.files_scanned == 1
+        assert sum1.imported == 1
+        assert sum1.skipped_duplicates == 0
+        assert sum1.total_cost_micro_usd == 10560
+        assert sum1.total_cost_usd == "0.010560"
+        let sum2 = import_sessions("claude-code", dir, db_path, false)
+        assert sum2.ok
+        assert sum2.imported == 0
+        assert sum2.skipped_duplicates == 1
+        let dry_db = std.path.join(base, "dry.db")
+        let sum3 = import_sessions("claude-code", dir, dry_db, true)
+        assert sum3.ok
+        assert sum3.dry_run
+        let db = open_db(db_path)?
+        defer close_db(move db)
+        let rows = list_traces(mut db, QueryFilter { limit: 10u64 })?
+        assert rows.len() == 1
+        let t = rows[0]
+        assert t.source == "claude-code"
+        assert t.session_id == "sess-claude-1"
+        assert t.provider == "anthropic"
+        assert t.model == "claude-sonnet-4-5"
+        assert t.input_tokens == 1200 && t.output_tokens == 500 && t.cached_tokens == 200
+        assert t.cost_usd == "0.010560" && t.cost_micro_usd == 10560
+        assert t.created_at_ms == 1767323046000i64
+        assert !t.request_body.contains("sk-secret-abcdef1234567")
+        assert t.request_body.contains("[REDACTED]")
+        assert t.response_body.contains("Exact decimals avoid drift.")
+        assert t.external_id.len() > 0
+        let filtered = list_traces(mut db, QueryFilter { source: "claude-code" })?
+        assert filtered.len() == 1
+        let wrong = list_traces(mut db, QueryFilter { source: "codex" })?
+        assert wrong.len() == 0
+    }
+}
+
+test "importer: codex jsonl import, tool calls, redaction and idempotency" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tracecask-codex")?
+        let base = tmp.keep()
+        let dir = std.path.join(base, "codex-sessions")
+        std.sys.Fs.make_dir_all(dir)?
+        let fixture = "{\"timestamp\":\"2026-01-02T03:04:05.000Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-sess-1\",\"model_provider\":\"openai\"}}\n{\"timestamp\":\"2026-01-02T03:04:06.000Z\",\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-4o\"}}\n{\"timestamp\":\"2026-01-02T03:04:07.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Run shell with key sk-proj-1234567890abc\"}]}}\n{\"timestamp\":\"2026-01-02T03:04:08.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Calling shell now.\"}]}}\n{\"timestamp\":\"2026-01-02T03:04:08.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"name\":\"shell\",\"arguments\":\"{}\"}}\n{\"timestamp\":\"2026-01-02T03:04:09.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"input_tokens\":1000,\"cached_input_tokens\":200,\"output_tokens\":500}}}}\n"
+        std.sys.write_text(std.path.join(dir, "rollout.jsonl"), fixture)?
+        let db_path = std.path.join(base, "traces.db")
+        let sum1 = import_sessions("codex", dir, db_path, false)
+        assert sum1.ok
+        assert sum1.imported == 1
+        assert sum1.total_cost_usd == "0.007250"
+        let sum2 = import_sessions("codex", dir, db_path, false)
+        assert sum2.imported == 0
+        assert sum2.skipped_duplicates == 1
+        let db = open_db(db_path)?
+        defer close_db(move db)
+        let rows = list_traces(mut db, QueryFilter { limit: 10u64 })?
+        assert rows.len() == 1
+        let t = rows[0]
+        assert t.source == "codex"
+        assert t.session_id == "codex-sess-1"
+        assert t.provider == "openai"
+        assert t.model == "gpt-4o"
+        assert t.cost_usd == "0.007250" && t.cost_micro_usd == 7250
+        assert t.request_body.contains("Run shell")
+        assert !t.request_body.contains("sk-proj-1234567890abc")
+        assert t.request_body.contains("[REDACTED]")
+        assert t.response_body.contains("Calling shell now.")
+        assert t.response_body.contains("shell")
+    }
+}
+
+test "importer: deterministic hash ids and iso8601 parsing" {
+    assert hash_hex("abc") == hash_hex("abc")
+    assert hash_hex("abc").len() == 16
+    assert hash_hex("abc") != hash_hex("abd")
+    assert parse_iso8601_ms("1970-01-01T00:00:00Z") == 0
+    assert parse_iso8601_ms("2026-01-02T03:04:06.000Z") == 1767323046000i64
+    assert parse_iso8601_ms("2026-01-02T03:04:06.500Z") == 1767323046500i64
+}
+
+test "importer: missing directory reports a clean error" {
+    provide { std.sys.Host } {
+        let sum = import_sessions("codex", "/nonexistent-tracecask-dir", ":memory:", true)
+        assert !sum.ok
+        assert sum.error.contains("path not found")
+    }
+}

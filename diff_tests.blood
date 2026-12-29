@@ -1,0 +1,105 @@
+namespace tracecask
+
+priv fn diff_trace(model: str, req: str, resp: str, latency: i64, ttft: i64, input: u64, output: u64, cached: u64) -> Trace {
+    let cost = calculate_cost(model, input, output, cached)
+    Trace {
+        provider: "openai",
+        model: model.clone(),
+        endpoint: "/v1/chat/completions",
+        method: "POST",
+        status_code: 200,
+        ttft_ms: ttft,
+        latency_ms: latency,
+        input_tokens: input.to_i64(),
+        output_tokens: output.to_i64(),
+        cached_tokens: cached.to_i64(),
+        cost_micro_usd: cost.micro_usd,
+        cost_usd: cost.cost_usd,
+        request_body: req.clone(),
+        response_body: resp.clone(),
+    }
+}
+
+test "diff: line diff classifies equal, added and removed lines" {
+    let lines = diff_lines("a\nb\nc", "a\nx\nc")
+    assert lines.len() == 4
+    assert lines[0].kind == "equal" && lines[0].text == "a" && lines[0].left_no == 1 && lines[0].right_no == 1
+    let removed: i64 = 0
+    let added: i64 = 0
+    for l in lines {
+        if l.kind == "removed" {
+            removed += 1
+            assert l.text == "b"
+        } else if l.kind == "added" {
+            added += 1
+            assert l.text == "x"
+        }
+    }
+    assert removed == 1 && added == 1
+    let hunks = build_hunks(lines, 3u64)
+    assert hunks.len() == 1
+    assert hunks[0].added == 1 && hunks[0].removed == 1
+    assert hunks[0].lines.len() == 4
+}
+
+test "diff: identical texts produce no changed lines" {
+    let lines = diff_lines("same\nlines", "same\nlines")
+    assert lines.len() == 2
+    let hunks = build_hunks(lines, 3u64)
+    assert hunks.len() == 0
+}
+
+test "diff: payload carries exact decimal cost and metric deltas" {
+    let left = diff_trace(
+        "gpt-4o",
+        r#"{"model":"gpt-4o","messages":[{"role":"system","content":"Be terse."},{"role":"user","content":"Say hi"}]}"#,
+        r#"{"model":"gpt-4o","choices":[{"message":{"role":"assistant","content":"Hello!"}}]}"#,
+        400,
+        100,
+        1000u64,
+        500u64,
+        200u64,
+    )
+    let right = diff_trace(
+        "gpt-4o-mini",
+        r#"{"model":"gpt-4o-mini","messages":[{"role":"system","content":"Be verbose."},{"role":"user","content":"Say hello"}]}"#,
+        r#"{"model":"gpt-4o-mini","choices":[{"message":{"role":"assistant","content":"Hello!"}}]}"#,
+        250,
+        80,
+        1000u64,
+        500u64,
+        200u64,
+    )
+    let l = Trace { id: 11, ..left }
+    let r = Trace { id: 12, ..right }
+    assert l.cost_usd == "0.007250" && l.cost_micro_usd == 7250
+    assert r.cost_usd == "0.000435" && r.cost_micro_usd == 435
+    let p = build_diff_payload(l, r)
+    assert p.left_id == 11 && p.right_id == 12
+    assert p.model_changed && p.left_model == "gpt-4o" && p.right_model == "gpt-4o-mini"
+    assert !p.provider_changed
+    assert p.cost_delta_micro_usd == -6815
+    assert p.cost_delta_usd == "-0.006815"
+    assert p.latency_delta_ms == -150
+    assert p.ttft_delta_ms == -20
+    assert p.input_tokens_delta == 0
+    assert p.output_tokens_delta == 0
+    assert p.cached_tokens_delta == 0
+    assert !p.prompt_identical
+    assert p.prompt_added >= 1 && p.prompt_removed >= 1
+    assert p.prompt_hunks.len() >= 1
+    assert p.response_identical
+    assert p.response_hunks.len() == 0
+}
+
+test "extract: normalized prompt and response text" {
+    let prompt = request_prompt_text(r#"{"system":"S","messages":[{"role":"user","content":[{"type":"text","text":"Hi there"}]}]}"#)
+    assert prompt == "system: S\nuser: Hi there"
+    let out = response_output_text(r#"{"choices":[{"message":{"role":"assistant","content":"Answer text"}}]}"#, false)
+    assert out == "Answer text"
+    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\ndata: [DONE]\n"
+    let assembled = response_output_text(sse, true)
+    assert assembled == "Hello"
+    let tools = tool_call_names(r#"{"tools":[{"function":{"name":"web_search"}}],"messages":[{"role":"user","content":"x"}]}"#, r#"{"choices":[{"message":{"tool_calls":[{"function":{"name":"python_exec","arguments":"{}"}}]}}]}"#)
+    assert tools.contains("web_search") && tools.contains("python_exec")
+}

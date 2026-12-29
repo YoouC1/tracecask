@@ -1,0 +1,305 @@
+namespace tracecask
+
+/// Optional overrides for a replay call. `api_key` is used only for the
+/// outbound request and is never persisted.
+pub struct ReplayOverrides {
+    pub has_model: bool = false,
+    pub model: str = "",
+    pub has_temperature: bool = false,
+    pub temperature: str = "",
+    pub has_max_tokens: bool = false,
+    pub max_tokens: str = "",
+    pub has_system_prompt: bool = false,
+    pub system_prompt: str = "",
+    pub has_messages: bool = false,
+    pub messages_json: str = "",
+    pub upstream: str = "",
+    pub api_key: str = "",
+}
+
+pub fn parse_replay_overrides(body: str) -> ReplayOverrides {
+    let out: ReplayOverrides = ReplayOverrides {}
+    if body.trim().len() == 0 {
+        return out
+    }
+    let root: std.json.Value = match jx_parse(body) {
+        .Some(r) => r,
+        .None => return out,
+    }
+    match jx_get(root, "model") {
+        .Some(v) => match v {
+            .Str { value } => {
+                if value.len() > 0 {
+                    out.has_model = true
+                    out.model = value.clone()
+                }
+            }
+            _ => (),
+        },
+        .None => (),
+    }
+    match jx_get(root, "temperature") {
+        .Some(v) => match v {
+            .Number { value } => {
+                out.has_temperature = true
+                out.temperature = value.text.clone()
+            }
+            .Str { value } => {
+                out.has_temperature = value.len() > 0
+                out.temperature = value.clone()
+            }
+            _ => (),
+        },
+        .None => (),
+    }
+    match jx_get(root, "max_tokens") {
+        .Some(v) => match v {
+            .Number { value } => {
+                out.has_max_tokens = true
+                out.max_tokens = value.text.clone()
+            }
+            .Str { value } => {
+                out.has_max_tokens = value.len() > 0
+                out.max_tokens = value.clone()
+            }
+            _ => (),
+        },
+        .None => (),
+    }
+    match jx_get(root, "system_prompt") {
+        .Some(v) => {
+            let t: str = content_blocks_text(v)
+            out.has_system_prompt = true
+            out.system_prompt = t
+        }
+        .None => (),
+    }
+    match jx_get(root, "messages") {
+        .Some(v) => {
+            out.has_messages = true
+            out.messages_json = std.text.show(v)
+        }
+        .None => (),
+    }
+    let up: str = jx_str(root, "upstream")
+    if up.len() > 0 {
+        out.upstream = up
+    }
+    let key: str = jx_str(root, "api_key")
+    if key.len() > 0 {
+        out.api_key = key
+    }
+    out
+}
+
+priv fn object_with_content_replaced(v: std.json.Value, system_prompt: str) -> str {
+    let out: str = std.text.with_capacity(128u64)
+    out.push("{")
+    let first: bool = true
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let has_content: bool = false
+            for i in 0..n {
+                if keys[i] == "content" {
+                    has_content = true
+                }
+                if !first { out.push(",") }
+                first = false
+                out.push(jx_string_value(keys[i]))
+                out.push(":")
+                if keys[i] == "content" {
+                    out.push(jx_string_value(system_prompt))
+                } else {
+                    out.push(std.text.show(values[i].clone()))
+                }
+            }
+            if !has_content {
+                if !first { out.push(",") }
+                out.push("\"content\":")
+                out.push(jx_string_value(system_prompt))
+            }
+        }
+        _ => (),
+    }
+    out.push("}")
+    out
+}
+
+/// Replaces the first system message or prepends one in a messages JSON array.
+pub fn inject_system_prompt(messages_json: str, system_prompt: str) -> str {
+    let sys_entry: str = std.text.with_capacity(system_prompt.len() + 32u64)
+    sys_entry.push("{\"role\":\"system\",\"content\":")
+    sys_entry.push(jx_string_value(system_prompt))
+    sys_entry.push("}")
+    let body: str = std.text.with_capacity(messages_json.len() + sys_entry.len() + 16u64)
+    let replaced: bool = false
+    let first_item: bool = true
+    body.push("[")
+    match jx_parse(messages_json) {
+        .Some(v) => match v {
+            .List { items } => {
+                let n: u64 = items.len()
+                if n == 0u64 {
+                    body.push(sys_entry)
+                    replaced = true
+                } else {
+                    for i in 0..n {
+                        let item: std.json.Value = items[i].clone()
+                        let role: str = jx_str(item, "role")
+                        if i == 0u64 && role == "system" {
+                            if !first_item { body.push(",") }
+                            body.push(object_with_content_replaced(item, system_prompt))
+                            replaced = true
+                        } else {
+                            if !first_item { body.push(",") }
+                            body.push(std.text.show(item))
+                        }
+                        first_item = false
+                    }
+                    if !replaced {
+                        let out2: str = std.text.with_capacity(body.len() + sys_entry.len() + 4u64)
+                        out2.push("[")
+                        out2.push(sys_entry)
+                        out2.push(",")
+                        let tail: str = body[1..body.len()].clone()
+                        out2.push(tail)
+                        out2.push("]")
+                        return out2
+                    }
+                }
+            }
+            _ => {
+                body.push(sys_entry)
+                replaced = true
+            },
+        },
+        .None => {
+            body.push(sys_entry)
+            replaced = true
+        },
+    }
+    body.push("]")
+    body
+}
+
+priv fn write_member(mut out: str, key: str, value_json: str, mut first: bool) {
+    if !first {
+        out.push(",")
+    }
+    first = false
+    out.push(jx_string_value(key))
+    out.push(":")
+    out.push(value_json)
+}
+
+/// Produces the replay request body from the original captured body and the
+/// user's overrides, preserving unrelated fields.
+pub fn build_replay_request_body(original_body: str, ov: ReplayOverrides, provider: str) -> str {
+    let out: str = std.text.with_capacity(original_body.len() + 256u64)
+    out.push("{")
+    let first: bool = true
+    let wrote_model: bool = false
+    let wrote_temp: bool = false
+    let wrote_max: bool = false
+    let wrote_messages: bool = false
+    let wrote_system: bool = false
+    let orig_messages: str = ""
+    let had_messages: bool = false
+    let root_opt: Option<std.json.Value> = jx_parse(original_body)
+    match root_opt {
+        .Some(root) => match root {
+            .Object { keys, values } => {
+                let n: u64 = std.num.min<u64>(keys.len(), values.len())
+                for i in 0..n {
+                    let key: str = keys[i].clone()
+                    let val: std.json.Value = values[i].clone()
+                    if key == "model" && ov.has_model {
+                        write_member(mut out, key, jx_string_value(ov.model), mut first)
+                        wrote_model = true
+                    } else if key == "temperature" && ov.has_temperature {
+                        write_member(mut out, key, jx_number_value(ov.temperature), mut first)
+                        wrote_temp = true
+                    } else if key == "max_tokens" && ov.has_max_tokens {
+                        write_member(mut out, key, jx_number_value(ov.max_tokens), mut first)
+                        wrote_max = true
+                    } else if key == "messages" && ov.has_messages {
+                        write_member(mut out, key, ov.messages_json, mut first)
+                        wrote_messages = true
+                    } else if key == "system" && provider == "anthropic" && ov.has_system_prompt {
+                        write_member(mut out, key, jx_string_value(ov.system_prompt), mut first)
+                        wrote_system = true
+                    } else if key == "messages" {
+                        let shown_msg: str = std.text.show(val)
+                        write_member(mut out, key, shown_msg, mut first)
+                        orig_messages = shown_msg
+                        had_messages = true
+                    } else {
+                        write_member(mut out, key, std.text.show(val), mut first)
+                    }
+                }
+            }
+            _ => (),
+        },
+        .None => (),
+    }
+    if !wrote_model && ov.has_model {
+        write_member(mut out, "model", jx_string_value(ov.model), mut first)
+    }
+    if !wrote_temp && ov.has_temperature {
+        write_member(mut out, "temperature", jx_number_value(ov.temperature), mut first)
+    }
+    if !wrote_max && ov.has_max_tokens {
+        write_member(mut out, "max_tokens", jx_number_value(ov.max_tokens), mut first)
+    }
+    if !wrote_messages && ov.has_messages {
+        write_member(mut out, "messages", ov.messages_json, mut first)
+    }
+    if !wrote_system && provider == "anthropic" && ov.has_system_prompt {
+        write_member(mut out, "system", jx_string_value(ov.system_prompt), mut first)
+    }
+    out.push("}")
+    if provider != "anthropic" && ov.has_system_prompt {
+        let base_messages: str = if ov.has_messages {
+            ov.messages_json.clone()
+        } else if had_messages {
+            orig_messages
+        } else {
+            "[]"
+        }
+        let new_messages: str = inject_system_prompt(base_messages, ov.system_prompt)
+        let rebuilt: str = std.text.with_capacity(out.len() + new_messages.len() + 32u64)
+        rebuilt.push("{")
+        let first2: bool = true
+        match jx_parse(out) {
+            .Some(root) => match root {
+                .Object { keys, values } => {
+                    let n: u64 = std.num.min<u64>(keys.len(), values.len())
+                    for i in 0..n {
+                        if keys[i] != "messages" {
+                            write_member(mut rebuilt, keys[i], std.text.show(values[i]), mut first2)
+                        }
+                    }
+                    write_member(mut rebuilt, "messages", new_messages, mut first2)
+                }
+                _ => (),
+            },
+            .None => (),
+        }
+        rebuilt.push("}")
+        return rebuilt
+    }
+    out
+}
+
+/// Builds a redacted header JSON object for a replayed request, never
+/// including the raw API key.
+pub fn replay_headers_json(provider: str, used_key: bool) -> str {
+    if used_key {
+        if provider == "anthropic" {
+            return "{\"content-type\":\"application/json\",\"x-api-key\":\"[REDACTED]\"}"
+        }
+        return "{\"content-type\":\"application/json\",\"authorization\":\"[REDACTED]\"}"
+    }
+    "{\"content-type\":\"application/json\"}"
+}

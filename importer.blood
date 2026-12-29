@@ -1,0 +1,520 @@
+namespace tracecask
+
+@derive(std.Json)
+pub struct ImportSummary {
+    pub source: str = "",
+    pub path: str = "",
+    pub files_scanned: i64 = 0,
+    pub lines_seen: i64 = 0,
+    pub imported: i64 = 0,
+    pub skipped_duplicates: i64 = 0,
+    pub skipped_invalid: i64 = 0,
+    pub total_cost_micro_usd: i64 = 0,
+    pub total_cost_usd: str = "0.000000",
+    pub dry_run: bool = false,
+    pub ok: bool = true,
+    pub error: str = "",
+}
+
+@overflow(wrap)
+pub fn fnv1a64(text: str) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    for i in 0..text.len() {
+        h = h ^ text.byte(i).to_u64()
+        h = h * 0x100000001b3u64
+    }
+    h
+}
+
+pub fn hash_hex(text: str) -> str {
+    let h: u64 = fnv1a64(text)
+    let digits: str = "0123456789abcdef"
+    let out: str = std.text.with_capacity(16u64)
+    let shift: i64 = 60i64
+    while shift >= 0i64 {
+        let nib: u64 = (h >> shift.to_u64()) & 15u64
+        out.push(digits[nib..nib + 1u64])
+        shift -= 4i64
+    }
+    out
+}
+
+priv fn digit_at(s: str, pos: u64) -> u64 {
+    if pos >= s.len() {
+        return 0u64
+    }
+    std.num.parse_u64(s[pos..pos + 1u64]) ?? 0u64
+}
+
+priv fn parse_two(s: str, pos: u64) -> u64 {
+    digit_at(s, pos) * 10u64 + digit_at(s, pos + 1u64)
+}
+
+priv fn parse_four(s: str, pos: u64) -> u64 {
+    digit_at(s, pos) * 1000u64 + digit_at(s, pos + 1u64) * 100u64 + digit_at(s, pos + 2u64) * 10u64 + digit_at(s, pos + 3u64)
+}
+
+/// Parses an ISO-8601 timestamp prefix (`YYYY-MM-DDTHH:MM:SS[.fff]Z`) to epoch ms.
+pub fn parse_iso8601_ms(s: str) -> i64 {
+    if s.len() < 19u64 {
+        return 0i64
+    }
+    let year: i64 = parse_four(s, 0u64).to_i64()
+    let month: i64 = parse_two(s, 5u64).to_i64()
+    let day: i64 = parse_two(s, 8u64).to_i64()
+    let hour: i64 = parse_two(s, 11u64).to_i64()
+    let minute: i64 = parse_two(s, 14u64).to_i64()
+    let second: i64 = parse_two(s, 17u64).to_i64()
+    let frac_ms: i64 = 0
+    let i: u64 = 19u64
+    while i < s.len() {
+        if s.byte(i) == 46u8 {
+            let mult: i64 = 100
+            let k: u64 = i + 1u64
+            while k < s.len() && k < i + 4u64 {
+                let b: u8 = s.byte(k)
+                if b < 48u8 || b > 57u8 {
+                    break
+                }
+                frac_ms += (b - 48u8).to_i64() * mult
+                mult = mult / 10i64
+                k += 1u64
+            }
+            break
+        }
+        i += 1u64
+    }
+    let y: i64 = year
+    let m: i64 = month
+    if m <= 2i64 {
+        y -= 1i64
+        m += 12i64
+    }
+    let era: i64 = std.i64.div_floor(y, 400i64)
+    let yoe: i64 = y - era * 400i64
+    let mp: i64 = m - 3i64
+    let doy: i64 = (153i64 * mp + 2i64) / 5i64 + day - 1i64
+    let doe: i64 = yoe * 365i64 + std.i64.div_floor(yoe, 4i64) - std.i64.div_floor(yoe, 100i64) + doy
+    let days: i64 = era * 146097i64 + doe - 719468i64
+    let secs: i64 = days * 86400i64 + hour * 3600i64 + minute * 60i64 + second
+    secs * 1000i64 + frac_ms
+}
+
+priv fn collect_jsonl(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries = match (try std.sys.Fs.list(dir)) {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
+    for e in entries {
+        let name: str = e.name.clone()
+        let child: str = std.path.join(dir, name)
+        if e.kind is .Dir {
+            collect_jsonl(child, mut out)
+        } else if e.kind is .File {
+            if child.ends_with(".jsonl") {
+                out.push(child)
+            }
+        }
+    }
+}
+
+pub struct ImportRecord {
+    pub source: str = "",
+    pub external_id: str = "",
+    pub timestamp_ms: i64 = 0,
+    pub provider: str = "",
+    pub model: str = "",
+    pub endpoint: str = "",
+    pub session_id: str = "",
+    pub user_text: str = "",
+    pub assistant_text: str = "",
+    pub input_tokens: u64 = 0,
+    pub output_tokens: u64 = 0,
+    pub cached_tokens: u64 = 0,
+}
+
+priv fn build_import_body(rec: ImportRecord) -> (str, str) {
+    let req: str = std.text.with_capacity(rec.user_text.len() + 160u64)
+    req.push("{\"model\":")
+    req.push(jx_string_value(rec.model))
+    req.push(",\"source\":")
+    req.push(jx_string_value(rec.source))
+    req.push(",\"session_id\":")
+    req.push(jx_string_value(rec.session_id))
+    req.push(",\"messages\":[{\"role\":\"user\",\"content\":")
+    req.push(jx_string_value(rec.user_text))
+    req.push("}]}")
+    let resp: str = std.text.with_capacity(rec.assistant_text.len() + 256u64)
+    resp.push("{\"model\":")
+    resp.push(jx_string_value(rec.model))
+    resp.push(",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":")
+    resp.push(jx_string_value(rec.assistant_text))
+    resp.push("}}],\"usage\":{\"prompt_tokens\":")
+    resp.push("${rec.input_tokens}")
+    resp.push(",\"completion_tokens\":")
+    resp.push("${rec.output_tokens}")
+    resp.push(",\"prompt_tokens_details\":{\"cached_tokens\":")
+    resp.push("${rec.cached_tokens}")
+    resp.push("}}}")
+    (req, resp)
+}
+
+priv fn record_import(mut db: bsqlite.Database, mut summary: ImportSummary, rec: ImportRecord, redaction_on: bool) needs { std.sys.Fs, std.sys.Clock } {
+    let found: Option<i64> = match (try find_trace_by_external(mut db, rec.source, rec.external_id)) {
+        .Ok(v) => v,
+        .Err(_) => .None,
+    }
+    if found is .Some(_) {
+        summary.skipped_duplicates += 1i64
+        return
+    }
+    let cost: CostEstimate = calculate_cost(rec.model, rec.input_tokens, rec.output_tokens, rec.cached_tokens)
+    summary.imported += 1i64
+    summary.total_cost_micro_usd += cost.micro_usd
+    if summary.dry_run {
+        return
+    }
+    let (req_raw, resp_raw) = build_import_body(rec)
+    let req: str = redact_payload(redaction_on, req_raw)
+    let resp: str = redact_payload(redaction_on, resp_raw)
+    let tr = Trace {
+        created_at_ms: rec.timestamp_ms,
+        provider: rec.provider.clone(),
+        model: rec.model.clone(),
+        endpoint: rec.endpoint.clone(),
+        method: "IMPORT",
+        status_code: 200i64,
+        is_stream: false,
+        ttft_ms: 0i64,
+        latency_ms: 0i64,
+        input_tokens: rec.input_tokens.to_i64(),
+        output_tokens: rec.output_tokens.to_i64(),
+        cached_tokens: rec.cached_tokens.to_i64(),
+        cost_micro_usd: cost.micro_usd,
+        cost_usd: cost.cost_usd.clone(),
+        session_id: rec.session_id.clone(),
+        request_headers_json: "{}",
+        request_body: req,
+        response_headers_json: "{}",
+        response_body: resp,
+        error_message: "",
+        parent_trace_id: 0i64,
+        source: rec.source.clone(),
+        external_id: rec.external_id.clone(),
+    }
+    let _ = match (try insert_trace(mut db, tr)) {
+        .Ok(id) => id,
+        .Err(_) => 0i64,
+    }
+}
+
+priv fn provider_for_model(model: str, fallback: str) -> str {
+    let lower: str = std.text.lower(model)
+    if lower.contains("claude") {
+        return "anthropic"
+    }
+    if lower.contains("gpt") || lower.contains("o1") || lower.contains("o3") || lower.contains("o4") || lower.contains("codex") {
+        return "openai"
+    }
+    fallback.clone()
+}
+
+priv fn import_claude_file(mut db: bsqlite.Database, mut summary: ImportSummary, file_path: str, text: str, redaction_on: bool) needs { std.sys.Fs, std.sys.Clock } {
+    let last_user: str = ""
+    let line_no: u64 = 0u64
+    for line in text.lines() {
+        line_no += 1u64
+        let trimmed: str = line.trim()
+        if trimmed.len() == 0 {
+            continue
+        }
+        summary.lines_seen += 1i64
+        let root: std.json.Value = match jx_parse(trimmed) {
+            .Some(r) => r,
+            .None => {
+                summary.skipped_invalid += 1i64
+                continue
+            }
+        }
+        let ty: str = jx_str(root, "type")
+        if ty == "user" {
+            match jx_get(root, "message") {
+                .Some(msg) => match jx_get(msg, "content") {
+                    .Some(c) => {
+                        let t: str = content_blocks_text(c)
+                        if t.len() > 0 {
+                            last_user = t
+                        }
+                    }
+                    .None => (),
+                },
+                .None => (),
+            }
+            continue
+        }
+        if ty != "assistant" {
+            continue
+        }
+        let model: str = jx_str(root, "model")
+        let content_text: str = ""
+        let input_tokens: u64 = 0u64
+        let output_tokens: u64 = 0u64
+        let cached_tokens: u64 = 0u64
+        let msg_id: str = jx_str(root, "uuid")
+        match jx_get(root, "message") {
+            .Some(msg) => {
+                if model.len() == 0 {
+                    model = jx_str(msg, "model")
+                }
+                if msg_id.len() == 0 {
+                    msg_id = jx_str(msg, "id")
+                }
+                match jx_get(msg, "content") {
+                    .Some(c) => content_text = content_blocks_text(c),
+                    .None => (),
+                }
+                match jx_get(msg, "usage") {
+                    .Some(u) => {
+                        let inp: u64 = jx_u64(u, "input_tokens")
+                        let cr: u64 = jx_u64(u, "cache_read_input_tokens")
+                        let cc: u64 = jx_u64(u, "cache_creation_input_tokens")
+                        cached_tokens = cr
+                        input_tokens = inp + cr + cc
+                        output_tokens = jx_u64(u, "output_tokens")
+                    }
+                    .None => (),
+                }
+            }
+            .None => (),
+        }
+        if model.len() == 0 && content_text.len() == 0 {
+            summary.skipped_invalid += 1i64
+            continue
+        }
+        let session_id: str = if jx_str(root, "sessionId").len() > 0 {
+            jx_str(root, "sessionId")
+        } else if jx_str(root, "session_id").len() > 0 {
+            jx_str(root, "session_id")
+        } else {
+            file_path.clone()
+        }
+        let ts: i64 = parse_iso8601_ms(jx_str(root, "timestamp"))
+        let ext_id: str = hash_hex("claude-code|${file_path}|${msg_id}|${line_no}")
+        let provider: str = provider_for_model(model, "anthropic")
+        let rec = ImportRecord {
+            source: "claude-code",
+            external_id: ext_id,
+            timestamp_ms: ts,
+            provider,
+            model,
+            endpoint: "/v1/messages",
+            session_id,
+            user_text: last_user.clone(),
+            assistant_text: content_text,
+            input_tokens,
+            output_tokens,
+            cached_tokens,
+        }
+        record_import(mut db, mut summary, rec, redaction_on)
+    }
+}
+
+priv fn import_codex_file(mut db: bsqlite.Database, mut summary: ImportSummary, file_path: str, text: str, redaction_on: bool) needs { std.sys.Fs, std.sys.Clock } {
+    let session_id: str = file_path.clone()
+    let model: str = ""
+    let last_user: str = ""
+    let pending_text: str = ""
+    let pending_ts: str = ""
+    let line_no: u64 = 0u64
+    for line in text.lines() {
+        line_no += 1u64
+        let trimmed: str = line.trim()
+        if trimmed.len() == 0 {
+            continue
+        }
+        summary.lines_seen += 1i64
+        let root: std.json.Value = match jx_parse(trimmed) {
+            .Some(r) => r,
+            .None => {
+                summary.skipped_invalid += 1i64
+                continue
+            }
+        }
+        let ty: str = jx_str(root, "type")
+        let ts: str = jx_str(root, "timestamp")
+        if ts.len() > 0 {
+            pending_ts = ts.clone()
+        }
+        let payload: std.json.Value = match jx_get(root, "payload") {
+            .Some(p) => p,
+            .None => continue,
+        }
+        if ty == "session_meta" {
+            let id: str = jx_str(payload, "id")
+            if id.len() > 0 {
+                session_id = id
+            }
+            let m: str = jx_str(payload, "model")
+            if m.len() > 0 {
+                model = m
+            }
+            continue
+        }
+        if ty == "turn_context" {
+            let m: str = jx_str(payload, "model")
+            if m.len() > 0 {
+                model = m
+            }
+            continue
+        }
+        if ty == "response_item" {
+            let pty: str = jx_str(payload, "type")
+            if pty == "message" {
+                let role: str = jx_str(payload, "role")
+                let content: std.json.Value = match jx_get(payload, "content") {
+                    .Some(c) => c,
+                    .None => continue,
+                }
+                let t: str = content_blocks_text(content)
+                if role == "user" {
+                    if t.len() > 0 {
+                        last_user = t
+                    }
+                } else if role == "assistant" {
+                    if t.len() > 0 {
+                        if pending_text.len() > 0 { pending_text.push("\n") }
+                        pending_text.push(t)
+                    }
+                }
+            } else if pty == "function_call" || pty == "custom_tool_call" {
+                let name: str = jx_str(payload, "name")
+                if name.len() > 0 {
+                    if pending_text.len() > 0 { pending_text.push("\n") }
+                    pending_text.push("tool_call ")
+                    pending_text.push(name)
+                }
+            }
+            continue
+        }
+        if ty == "event_msg" && jx_str(payload, "type") == "token_count" {
+            let info: std.json.Value = match jx_get(payload, "info") {
+                .Some(v) => v,
+                .None => continue,
+            }
+            let usage: std.json.Value = match jx_get(info, "last_token_usage") {
+                .Some(v) => v,
+                .None => match jx_get(info, "total_token_usage") {
+                    .Some(v) => v,
+                    .None => continue,
+                },
+            }
+            let input_tokens: u64 = jx_u64(usage, "input_tokens")
+            let cached_tokens: u64 = jx_u64(usage, "cached_input_tokens")
+            if cached_tokens == 0u64 {
+                cached_tokens = jx_u64(usage, "cached_tokens")
+            }
+            let output_tokens: u64 = jx_u64(usage, "output_tokens")
+            if input_tokens == 0u64 && cached_tokens > 0u64 {
+                input_tokens = cached_tokens
+            }
+            if input_tokens == 0u64 && output_tokens == 0u64 && pending_text.len() == 0 && last_user.len() == 0 {
+                summary.skipped_invalid += 1i64
+                continue
+            }
+            let ext_id: str = hash_hex("codex|${file_path}|${line_no}|${pending_ts}")
+            let prov: str = provider_for_model(model, "openai")
+            let rec = ImportRecord {
+                source: "codex",
+                external_id: ext_id,
+                timestamp_ms: parse_iso8601_ms(pending_ts),
+                provider: prov,
+                model: model.clone(),
+                endpoint: "/v1/responses",
+                session_id: session_id.clone(),
+                user_text: last_user.clone(),
+                assistant_text: pending_text.clone(),
+                input_tokens,
+                output_tokens,
+                cached_tokens,
+            }
+            record_import(mut db, mut summary, rec, redaction_on)
+            pending_text = ""
+        }
+    }
+    if pending_text.len() > 0 {
+        let ext_id: str = hash_hex("codex|${file_path}|eof|${pending_ts}")
+        let prov: str = provider_for_model(model, "openai")
+        let rec = ImportRecord {
+            source: "codex",
+            external_id: ext_id,
+            timestamp_ms: parse_iso8601_ms(pending_ts),
+            provider: prov,
+            model,
+            endpoint: "/v1/responses",
+            session_id,
+            user_text: last_user,
+            assistant_text: pending_text,
+            input_tokens: 0u64,
+            output_tokens: 0u64,
+            cached_tokens: 0u64,
+        }
+        record_import(mut db, mut summary, rec, redaction_on)
+    }
+}
+
+/// Imports a directory of local session logs for `source` ("claude-code" or "codex").
+pub fn import_sessions(source: str, path: str, db_path: str, dry_run: bool) -> ImportSummary needs { std.sys.Fs, std.sys.Clock } {
+    let summary: ImportSummary = ImportSummary {
+        source: source.clone(),
+        path: path.clone(),
+        dry_run,
+    }
+    let path_exists: bool = match (try std.sys.Fs.exists(path)) {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+    if !path_exists {
+        summary.ok = false
+        summary.error = "path not found: ${path}"
+        return summary
+    }
+    let db = match (try open_db(db_path)) {
+        .Ok(d) => d,
+        .Err(_) => {
+            summary.ok = false
+            summary.error = "could not open database at ${db_path}"
+            return summary
+        }
+    }
+    let redaction_on: bool = match (try redaction_enabled(mut db)) {
+        .Ok(v) => v,
+        .Err(_) => true,
+    }
+    let files: Vec<str> = []
+    collect_jsonl(path, mut files)
+    files.sort()
+    for f in files {
+        summary.files_scanned += 1i64
+        let text_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(f)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        let text: str = match text_opt {
+            .Some(t) => t,
+            .None => {
+                summary.skipped_invalid += 1i64
+                continue
+            }
+        }
+        if source == "claude-code" {
+            import_claude_file(mut db, mut summary, f, text, redaction_on)
+        } else {
+            import_codex_file(mut db, mut summary, f, text, redaction_on)
+        }
+    }
+    close_db(move db)
+    summary.total_cost_usd = micro_to_usd(summary.total_cost_micro_usd)
+    summary
+}

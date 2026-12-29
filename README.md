@@ -10,6 +10,9 @@ Self-hosting Langfuse requires **7 Docker containers and 16 GiB RAM** minimum. *
 - **Live Spend Kill-Switch:** Set a daily USD cap; TraceCask blocks runaway agent loops locally with HTTP 429 before they drain your API credit, and records the blocked request.
 - **100% Local-First Privacy:** Prompts, source code, and tool calls never leave `127.0.0.1`. `Authorization`, `x-api-key`, `Cookie`, and common API-key patterns are redacted before SQLite writes.
 - **Embedded Web Studio:** Sleek dark/light dashboard served directly from the binary — zero Node, zero Docker, zero external CDN. Live SSE trace tail, trace inspector, model cost chart, budget control, and copy-paste quick-connect snippets.
+- **Side-by-Side Diff & 1-Click Replay:** Diff any two traces (prompt + response hunks with exact decimal cost/latency/token deltas) and replay a request against another model/provider/temperature with linked `parent_trace_id` — still behind the budget kill-switch and redactor.
+- **Local Agent Session Importers:** `tracecask import claude-code` and `tracecask import codex` scan `~/.claude/projects` / `~/.codex/sessions` JSONL transcripts, redact secrets, compute exact decimal costs, and import idempotently.
+- **Scored Fuzzy Search:** `GET /api/traces?q=...&fuzzy=1` ranks matches across model, provider, session, prompt, response, and tool-call names with matched snippet previews; Web Studio supports `/`, `j`/`k`, `r`, `d`, and `Esc` keyboard navigation.
 
 ## Run
 
@@ -29,6 +32,10 @@ export ANTHROPIC_BASE_URL="http://127.0.0.1:4318"
 ./tracecask stats --json
 ./tracecask version
 ./tracecask --help
+
+# Import local AI coding-agent session logs (idempotent, redacted)
+./tracecask import claude-code --path ~/.claude/projects --db ~/.tracecask/traces.db --json
+./tracecask import codex --path ~/.codex/sessions --db ~/.tracecask/traces.db --dry-run
 ```
 
 `up` flags: `--host`, `--port`, `--db`, `--daily-budget-usd`, `--openai-upstream`, `--anthropic-upstream`.
@@ -51,8 +58,10 @@ JSON responses and SSE streams are passed through verbatim. Streaming usage is a
 |---|---|---|
 | GET | `/` | Embedded Web Studio |
 | GET | `/api/health` | Liveness payload |
-| GET | `/api/traces?limit=&offset=&q=&provider=&model=` | Filtered, paginated trace list |
+| GET | `/api/traces?limit=&offset=&q=&provider=&model=&source=&fuzzy=1` | Filtered, paginated trace list; `fuzzy=1` ranks with snippets/scores |
 | GET | `/api/traces/:id` | Full trace detail |
+| GET | `/api/diff?left=<id>&right=<id>` | Prompt/response hunks + exact metric and cost deltas |
+| POST | `/api/traces/:id/replay` | Replay with model/temperature/max_tokens/system_prompt/messages/upstream/api_key overrides |
 | DELETE | `/api/traces` | Clear all traces |
 | DELETE | `/api/traces/:id` | Delete one trace |
 | GET | `/api/stats` | Totals, today spend, averages, model/provider breakdowns |
@@ -71,7 +80,9 @@ blood build tracecask.main --opt 3 -o ./tracecask
 python3 tests/e2e.py
 ```
 
-`tests/e2e.py` spins up a local mock OpenAI/Anthropic upstream, starts the compiled binary on ephemeral ports, and asserts verbatim JSON + SSE passthrough, exact decimal costs and micro-USD totals, secret redaction in SQLite and API output, the 429 budget kill-switch, the Web Studio HTML, live `/api/events` delivery, binary size, and idle RSS. Set `TRACECASK_BIN` to test a binary at another path.
+`tests/e2e.py` spins up a local mock OpenAI/Anthropic upstream, starts the compiled binary on ephemeral ports, and asserts verbatim JSON + SSE passthrough, exact decimal costs and micro-USD totals, secret redaction in SQLite and API output, the 429 budget kill-switch, the Web Studio HTML, live `/api/events` delivery, binary size, and idle RSS. It also verifies Milestone 2 end to end: replay against the mock upstream with model/prompt overrides and `parent_trace_id` linking, replay blocking with HTTP 429 when the budget is exceeded, exact diff hunks and cost/latency deltas via `/api/diff`, idempotent/redacted/exact-cost imports from `tests/fixtures/` for both `claude-code` and `codex`, and ranked fuzzy search with snippets via `/api/traces?q=...&fuzzy=1`. Set `TRACECASK_BIN` to test a binary at another path.
+
+SQLite schema upgrades are additive and automatic: opening an older database adds the `parent_trace_id`, `source`, and `external_id` columns without touching existing rows.
 
 ## Documentation
 - [Three-Gate & 100-Point Evaluation](docs/EVALUATION.md)
