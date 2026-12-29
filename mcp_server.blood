@@ -1,0 +1,449 @@
+namespace tracecask
+
+priv fn mcp_q(s: str) -> str {
+    std.text.show(std.json.Value.Str { value: s.clone() })
+}
+
+priv fn mcp_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys[i] == key {
+                    return .Some(values[i].clone())
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn mcp_value_text(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        .Number { value } => value.text.clone(),
+        .Bool { value } => if value { "true" } else { "false" },
+        .Null => "",
+        _ => std.text.show(v),
+    }
+}
+
+priv fn mcp_str(v: std.json.Value, key: str) -> str {
+    match mcp_get(v, key) {
+        .Some(x) => mcp_value_text(x),
+        .None => "",
+    }
+}
+
+priv fn mcp_u64(v: std.json.Value, key: str, fallback: u64) -> u64 {
+    match mcp_get(v, key) {
+        .Some(x) => {
+            let t: str = mcp_value_text(x)
+            let parsed: Option<u64> = try std.num.parse_u64(t.trim())
+            match parsed {
+                .Some(n) => n,
+                .None => {
+                    let f: f64 = std.num.parse_f64(t.trim()) ?? 0.0
+                    if f > 0.0 && f < 1_000_000_000.0 { f.to_u64() } else { fallback }
+                }
+            }
+        }
+        .None => fallback,
+    }
+}
+
+priv fn mcp_bool(v: std.json.Value, key: str) -> bool {
+    match mcp_get(v, key) {
+        .Some(x) => match x {
+            .Bool { value } => value,
+            .Str { value } => {
+                let lo: str = std.text.lower(value)
+                lo == "true" || lo == "1" || lo == "yes"
+            }
+            .Number { value } => parse_num_text(value.text) > 0u64,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+pub fn mcp_text_result(inner_json: str, is_error: bool) -> str {
+    let flag: str = if is_error { "true" } else { "false" }
+    "{\"content\":[{\"type\":\"text\",\"text\":${mcp_q(inner_json)}}],\"isError\":${flag}}"
+}
+
+fn mcp_trace_meta(t: Trace, snippet: str, score: f64, field: str) -> str {
+    let out: str = std.text.with_capacity(512u64)
+    out.push("{\"id\":${t.id}")
+    out.push(",\"provider\":${mcp_q(t.provider)}")
+    out.push(",\"model\":${mcp_q(t.model)}")
+    out.push(",\"source\":${mcp_q(t.source)}")
+    out.push(",\"endpoint\":${mcp_q(t.endpoint)}")
+    out.push(",\"status_code\":${t.status_code}")
+    out.push(",\"cost_usd\":${mcp_q(t.cost_usd)}")
+    out.push(",\"cost_micro_usd\":${t.cost_micro_usd}")
+    out.push(",\"input_tokens\":${t.input_tokens}")
+    out.push(",\"output_tokens\":${t.output_tokens}")
+    out.push(",\"cached_tokens\":${t.cached_tokens}")
+    out.push(",\"latency_ms\":${t.latency_ms}")
+    out.push(",\"ttft_ms\":${t.ttft_ms}")
+    out.push(",\"session_id\":${mcp_q(t.session_id)}")
+    out.push(",\"created_at_ms\":${t.created_at_ms}")
+    out.push(",\"otel_trace_id\":${mcp_q(t.otel_trace_id)}")
+    out.push(",\"span_id\":${mcp_q(t.span_id)}")
+    out.push(",\"span_name\":${mcp_q(t.span_name)}")
+    out.push(",\"score\":${score}")
+    out.push(",\"field\":${mcp_q(field)}")
+    out.push(",\"snippet\":${mcp_q(snippet)}}")
+    out
+}
+
+fn tool_get_spend_summary(db_path: str) -> (str, bool) needs { std.sys.Fs, std.sys.Clock } {
+    let db = match (try open_db(db_path)) {
+        .Ok(d) => d,
+        .Err(_) => return ("{\"error\":\"could not open trace database\"}", true),
+    }
+    let stats: Stats = match (try get_stats(mut db)) {
+        .Ok(v) => v,
+        .Err(_) => {
+            close_db(move db)
+            return ("{\"error\":\"could not compute spend summary\"}", true)
+        }
+    }
+    let budget: BudgetState = match (try get_budget(mut db)) {
+        .Ok(v) => v,
+        .Err(_) => {
+            close_db(move db)
+            return ("{\"error\":\"could not read budget\"}", true)
+        }
+    }
+    close_db(move db)
+    let inner: str = "{\"total_cost_usd\":${mcp_q(stats.total_cost_usd)},\"total_cost_micro_usd\":${stats.total_cost_micro_usd},\"today_cost_usd\":${mcp_q(stats.today_cost_usd)},\"today_cost_micro_usd\":${stats.today_cost_micro_usd},\"total_tokens\":${stats.total_tokens},\"total_requests\":${stats.total_requests},\"total_input_tokens\":${stats.total_input_tokens},\"total_output_tokens\":${stats.total_output_tokens},\"total_cached_tokens\":${stats.total_cached_tokens},\"budget\":${std.json.encode(budget)},\"models\":${std.json.encode(stats.models)},\"providers\":${std.json.encode(stats.providers)}}"
+    (inner, false)
+}
+
+fn tool_search_traces(db_path: str, args: std.json.Value) -> (str, bool) needs { std.sys.Fs } {
+    let query: str = mcp_str(args, "query")
+    let limit: u64 = std.num.clamp(mcp_u64(args, "limit", 10u64), 1u64, 50u64)
+    let model: str = mcp_str(args, "model")
+    let source: str = mcp_str(args, "source")
+    let db = match (try open_db(db_path)) {
+        .Ok(d) => d,
+        .Err(_) => return ("{\"error\":\"could not open trace database\"}", true),
+    }
+    let candidates = match (try list_traces(mut db, QueryFilter { limit: 1000u64, offset: 0u64, q: "", provider: "", model: model.clone(), source: source.clone() })) {
+        .Ok(v) => v,
+        .Err(_) => {
+            close_db(move db)
+            return ("{\"error\":\"could not list traces\"}", true)
+        }
+    }
+    close_db(move db)
+    let inner: str = std.text.with_capacity(1024u64)
+    if query.trim().len() > 0 {
+        let ranked = rank_traces(candidates, query)
+        let capped: u64 = std.num.min<u64>(limit, ranked.len())
+        inner.push("{\"query\":${mcp_q(query)},\"matched\":${ranked.len().to_i64()},\"hits\":[")
+        for i in 0..capped {
+            if i > 0u64 { inner.push(",") }
+            let t: Trace = ranked[i].trace.clone()
+            inner.push(mcp_trace_meta(t, ranked[i].hit.snippet.clone(), ranked[i].hit.score, ranked[i].hit.field.clone()))
+        }
+        inner.push("]}")
+        return (inner.clone(), false)
+    }
+    let capped: u64 = std.num.min<u64>(limit, candidates.len())
+    inner.push("{\"query\":\"\",\"matched\":${candidates.len().to_i64()},\"hits\":[")
+    for i in 0..capped {
+        if i > 0u64 { inner.push(",") }
+        inner.push(mcp_trace_meta(candidates[i].clone(), "", 0.0, ""))
+    }
+    inner.push("]}")
+    (inner.clone(), false)
+}
+
+fn tool_inspect_trace(db_path: str, args: std.json.Value) -> (str, bool) needs { std.sys.Fs } {
+    let id: u64 = mcp_u64(args, "id", 0u64)
+    let otel_id: str = mcp_str(args, "otel_trace_id")
+    let db = match (try open_db(db_path)) {
+        .Ok(d) => d,
+        .Err(_) => return ("{\"error\":\"could not open trace database\"}", true),
+    }
+    if id > 0u64 {
+        let found: Option<Trace> = match (try get_trace(mut db, id.to_i64())) {
+            .Ok(v) => v,
+            .Err(_) => .None,
+        }
+        close_db(move db)
+        match found {
+            .Some(t) => return (std.json.encode(t), false),
+            .None => return ("{\"error\":\"trace not found\"}", true),
+        }
+    }
+    if otel_id.len() > 0 {
+        let rows = match (try list_traces(mut db, QueryFilter { limit: 5000u64, offset: 0u64 })) {
+            .Ok(v) => v,
+            .Err(_) => {
+                close_db(move db)
+                return ("{\"error\":\"could not list traces\"}", true)
+            }
+        }
+        close_db(move db)
+        match build_waterfall_detail(rows, otel_id) {
+            .Some(d) => return (std.json.encode(d), false),
+            .None => return ("{\"error\":\"waterfall not found\"}", true),
+        }
+    }
+    close_db(move db)
+    ("{\"error\":\"id or otel_trace_id is required\"}", true)
+}
+
+fn tool_get_slowest_calls(db_path: str, args: std.json.Value) -> (str, bool) needs { std.sys.Fs } {
+    let limit: u64 = std.num.clamp(mcp_u64(args, "limit", 5u64), 1u64, 50u64)
+    let metric_raw: str = mcp_str(args, "metric")
+    let metric: str = if std.text.lower(metric_raw.trim()) == "ttft" { "ttft" } else { "latency" }
+    let db = match (try open_db(db_path)) {
+        .Ok(d) => d,
+        .Err(_) => return ("{\"error\":\"could not open trace database\"}", true),
+    }
+    let rows = match (try list_traces(mut db, QueryFilter { limit: 1000u64, offset: 0u64 })) {
+        .Ok(v) => v,
+        .Err(_) => {
+            close_db(move db)
+            return ("{\"error\":\"could not list traces\"}", true)
+        }
+    }
+    close_db(move db)
+    rows.sort_by(|a: Trace, b: Trace| -> std.Ordering {
+        let av: i64 = if metric == "ttft" { a.ttft_ms } else { a.latency_ms }
+        let bv: i64 = if metric == "ttft" { b.ttft_ms } else { b.latency_ms }
+        if av > bv {
+            std.Ordering.Less
+        } else if av < bv {
+            std.Ordering.Greater
+        } else if a.id > b.id {
+            std.Ordering.Less
+        } else if a.id < b.id {
+            std.Ordering.Greater
+        } else {
+            std.Ordering.Equal
+        }
+    })
+    let capped: u64 = std.num.min<u64>(limit, rows.len())
+    let inner: str = std.text.with_capacity(1024u64)
+    inner.push("{\"metric\":${mcp_q(metric)},\"calls\":[")
+    for i in 0..capped {
+        if i > 0u64 { inner.push(",") }
+        inner.push(mcp_trace_meta(rows[i].clone(), "", 0.0, ""))
+    }
+    inner.push("]}")
+    (inner.clone(), false)
+}
+
+fn tool_set_budget_cap(db_path: str, args: std.json.Value) -> (str, bool) needs { std.sys.Fs, std.sys.Clock } {
+    let has_usd: bool = mcp_get(args, "daily_budget_usd") is .Some(_)
+    let usd_text: str = mcp_str(args, "daily_budget_usd")
+    let has_enabled: bool = mcp_get(args, "enabled") is .Some(_)
+    let enabled_arg: bool = mcp_bool(args, "enabled")
+    let db = match (try open_db(db_path)) {
+        .Ok(d) => d,
+        .Err(_) => return ("{\"error\":\"could not open trace database\"}", true),
+    }
+    let current: BudgetState = match (try get_budget(mut db)) {
+        .Ok(v) => v,
+        .Err(_) => {
+            close_db(move db)
+            return ("{\"error\":\"could not read budget\"}", true)
+        }
+    }
+    let new_micro: i64 = if has_usd { usd_to_micro(usd_text) } else { current.daily_budget_micro_usd }
+    let new_enabled: bool = if has_usd {
+        if new_micro <= 0i64 {
+            false
+        } else if has_enabled {
+            enabled_arg
+        } else {
+            true
+        }
+    } else if has_enabled {
+        enabled_arg
+    } else {
+        current.enabled
+    }
+    let res: Result<(), bsqlite.Error> = try set_budget(mut db, new_micro, new_enabled)
+    match res {
+        .Ok(_) => (),
+        .Err(_) => {
+            close_db(move db)
+            return ("{\"error\":\"could not update budget\"}", true)
+        }
+    }
+    let updated: BudgetState = match (try get_budget(mut db)) {
+        .Ok(v) => v,
+        .Err(_) => {
+            close_db(move db)
+            return ("{\"error\":\"could not read budget\"}", true)
+        }
+    }
+    close_db(move db)
+    (std.json.encode(updated), false)
+}
+
+pub fn mcp_call_tool(db_path: str, name: str, args: std.json.Value) -> str needs { std.sys.Fs, std.sys.Clock } {
+    if name == "get_spend_summary" {
+        let (inner, failed) = tool_get_spend_summary(db_path)
+        return mcp_text_result(inner, failed)
+    }
+    if name == "search_traces" {
+        let (inner, failed) = tool_search_traces(db_path, args)
+        return mcp_text_result(inner, failed)
+    }
+    if name == "inspect_trace" {
+        let (inner, failed) = tool_inspect_trace(db_path, args)
+        return mcp_text_result(inner, failed)
+    }
+    if name == "get_slowest_calls" {
+        let (inner, failed) = tool_get_slowest_calls(db_path, args)
+        return mcp_text_result(inner, failed)
+    }
+    if name == "set_budget_cap" {
+        let (inner, failed) = tool_set_budget_cap(db_path, args)
+        return mcp_text_result(inner, failed)
+    }
+    mcp_text_result("{\"error\":\"unknown tool: ${name}\"}", true)
+}
+
+fn mcp_tool_def(name: str, description: str, schema: str) -> str {
+    "{\"name\":${mcp_q(name)},\"description\":${mcp_q(description)},\"inputSchema\":${schema}}"
+}
+
+pub fn mcp_tools_list_json() -> str {
+    let out: str = std.text.with_capacity(2048u64)
+    out.push("[")
+    out.push(mcp_tool_def(
+        "get_spend_summary",
+        "Return total and today exact USD spend, token and request totals, budget guardrail status, and per-model/per-provider breakdown.",
+        "{\"type\":\"object\",\"properties\":{},\"required\":[]}",
+    ))
+    out.push(",")
+    out.push(mcp_tool_def(
+        "search_traces",
+        "Fuzzy-search recorded traces across model, provider, session, prompt, response, and tool calls. Returns redacted metadata and snippets.",
+        "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Search text\"},\"limit\":{\"type\":\"integer\",\"description\":\"Maximum hits (default 10)\"},\"model\":{\"type\":\"string\"},\"source\":{\"type\":\"string\"}},\"required\":[\"query\"]}",
+    ))
+    out.push(",")
+    out.push(mcp_tool_def(
+        "inspect_trace",
+        "Fetch a redacted trace by local id, or the full parent/child waterfall by OTLP trace id.",
+        "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\",\"description\":\"Local trace id\"},\"otel_trace_id\":{\"type\":\"string\",\"description\":\"OTLP traceId for the full waterfall\"}},\"required\":[]}",
+    ))
+    out.push(",")
+    out.push(mcp_tool_def(
+        "get_slowest_calls",
+        "Return the slowest traces or spans by latency or TTFT, with exact cost and model.",
+        "{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"description\":\"Number of calls (default 5)\"},\"metric\":{\"type\":\"string\",\"enum\":[\"latency\",\"ttft\"]}},\"required\":[]}",
+    ))
+    out.push(",")
+    out.push(mcp_tool_def(
+        "set_budget_cap",
+        "Update the daily USD budget guardrail cap. Pass daily_budget_usd 0 to disable, or a positive amount to arm it.",
+        "{\"type\":\"object\",\"properties\":{\"daily_budget_usd\":{\"type\":\"number\",\"description\":\"Daily USD cap; 0 disables the guardrail\"},\"enabled\":{\"type\":\"boolean\"}},\"required\":[\"daily_budget_usd\"]}",
+    ))
+    out.push("]")
+    out.clone()
+}
+
+fn mcp_response(id_text: str, result_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_text},\"result\":${result_json}}"
+}
+
+fn mcp_error_response(id_text: str, code: i64, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_text},\"error\":{\"code\":${code},\"message\":${mcp_q(message)}}}"
+}
+
+/// Handles one newline-delimited MCP JSON-RPC 2.0 message. Returns the response
+/// line (without trailing newline), or an empty string for notifications.
+pub fn handle_mcp_message(db_path: str, line: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let trimmed: str = line.trim()
+    if trimmed.len() == 0 {
+        return ""
+    }
+    let root: std.json.Value = match (try std.json.decode_value_bytes(trimmed, 128u64)) {
+        .Ok(v) => v,
+        .Err(_) => return mcp_error_response("null", -32700i64, "Parse error"),
+    }
+    let id_opt: Option<std.json.Value> = mcp_get(root, "id")
+    let id_text: str = match id_opt {
+        .Some(v) => std.text.show(v),
+        .None => "null",
+    }
+    let is_notification: bool = id_opt is .None
+    if is_notification {
+        return ""
+    }
+    let method: str = mcp_str(root, "method")
+    let params: std.json.Value = mcp_get(root, "params") ?? std.json.Value.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+    if method == "initialize" {
+        let requested: str = mcp_str(params, "protocolVersion")
+        let proto: str = if requested.len() > 0 { requested } else { "2024-11-05" }
+        let result: str = "{\"protocolVersion\":${mcp_q(proto)},\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"tracecask\",\"version\":${mcp_q(VERSION)}},\"instructions\":\"Local TraceCask spend, search, inspection, latency, and budget tools.\"}"
+        return mcp_response(id_text, result)
+    }
+    if method == "ping" {
+        return mcp_response(id_text, "{}")
+    }
+    if method == "tools/list" {
+        return mcp_response(id_text, "{\"tools\":${mcp_tools_list_json()}}")
+    }
+    if method == "tools/call" {
+        let name: str = mcp_str(params, "name")
+        let args: std.json.Value = mcp_get(params, "arguments") ?? std.json.Value.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+        if name.len() == 0 {
+            return mcp_error_response(id_text, -32602i64, "Missing tool name")
+        }
+        let result: str = mcp_call_tool(db_path, name, args)
+        return mcp_response(id_text, result)
+    }
+    mcp_error_response(id_text, -32601i64, "Method not found: ${method}")
+}
+
+/// Runs the MCP JSON-RPC 2.0 server over stdin/stdout. Only valid JSON-RPC
+/// lines are written to stdout.
+pub fn run_mcp_stdio(db_path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let buf = std.bytes.Bytes.new()
+    let scanned: u64 = 0u64
+    while true {
+        let n: u64 = match (try std.sys.Stdio.read_in(mut buf)) {
+            .Ok(v) => v,
+            .Err(_) => 0u64,
+        }
+        if n == 0u64 {
+            break
+        }
+        let raw: [u8] = buf.view_of()
+        let line_start: u64 = scanned
+        let i: u64 = scanned
+        while i < raw.len() {
+            if raw[i] == 10u8 {
+                let line_text: str = std.text.from_utf8_lossy(raw[line_start..i])
+                let resp: str = handle_mcp_message(db_path, line_text)
+                if resp.len() > 0u64 {
+                    std.sys.Stdio.write_out("${resp}\n") ?? ()
+                }
+                line_start = i + 1u64
+            }
+            i += 1u64
+        }
+        scanned = line_start
+    }
+    let raw2: [u8] = buf.view_of()
+    if scanned < raw2.len() {
+        let tail: str = std.text.from_utf8_lossy(raw2[scanned..raw2.len()])
+        let resp: str = handle_mcp_message(db_path, tail)
+        if resp.len() > 0u64 {
+            std.sys.Stdio.write_out("${resp}\n") ?? ()
+        }
+    }
+    0u8
+}

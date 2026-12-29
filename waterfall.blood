@@ -1,0 +1,472 @@
+namespace tracecask
+
+@derive(std.Json)
+pub struct WaterfallSummary {
+    pub trace_key: str = "",
+    pub otel_trace_id: str = "",
+    pub root_span: str = "",
+    pub root_trace_id: i64 = 0,
+    pub span_count: i64 = 0,
+    pub total_cost_micro_usd: i64 = 0,
+    pub total_cost_usd: str = "0.000000",
+    pub total_duration_ms: i64 = 0,
+    pub start_ms: i64 = 0,
+    pub end_ms: i64 = 0,
+    pub error: bool = false,
+    pub models: Vec<str> = [],
+    pub sources: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct WaterfallEnvelope {
+    pub waterfalls: Vec<WaterfallSummary> = [],
+    pub count: i64 = 0,
+}
+
+@derive(std.Json)
+pub struct WaterfallSpan {
+    pub id: i64 = 0,
+    pub trace_id: str = "",
+    pub span_id: str = "",
+    pub parent_span_id: str = "",
+    pub parent_index: i64 = -1,
+    pub name: str = "",
+    pub kind: str = "",
+    pub depth: i64 = 0,
+    pub start_offset_ms: i64 = 0,
+    pub duration_ms: i64 = 0,
+    pub start_ms: i64 = 0,
+    pub end_ms: i64 = 0,
+    pub ttft_ms: i64 = 0,
+    pub provider: str = "",
+    pub model: str = "",
+    pub status_code: i64 = 0,
+    pub is_error: bool = false,
+    pub input_tokens: i64 = 0,
+    pub output_tokens: i64 = 0,
+    pub cached_tokens: i64 = 0,
+    pub cost_micro_usd: i64 = 0,
+    pub cost_usd: str = "0.000000",
+    pub request_body: str = "",
+    pub response_body: str = "",
+    pub error_message: str = "",
+    pub child_count: i64 = 0,
+}
+
+@derive(std.Json)
+pub struct WaterfallDetail {
+    pub trace_key: str = "",
+    pub otel_trace_id: str = "",
+    pub root_span: str = "",
+    pub root_trace_id: i64 = 0,
+    pub span_count: i64 = 0,
+    pub total_cost_micro_usd: i64 = 0,
+    pub total_cost_usd: str = "0.000000",
+    pub total_duration_ms: i64 = 0,
+    pub start_ms: i64 = 0,
+    pub end_ms: i64 = 0,
+    pub error: bool = false,
+    pub spans: Vec<WaterfallSpan> = [],
+}
+
+priv struct Group {
+    key: str,
+    spans: Vec<Trace>,
+}
+
+priv fn span_start(t: Trace) -> i64 {
+    if t.start_ms > 0i64 { t.start_ms } else { t.created_at_ms }
+}
+
+priv fn span_end(t: Trace) -> i64 {
+    let start: i64 = span_start(t)
+    if t.end_ms > start {
+        t.end_ms
+    } else if start + t.latency_ms > start {
+        start + t.latency_ms
+    } else {
+        start
+    }
+}
+
+fn find_trace_pos(traces: Vec<Trace>, id: i64) -> i64 {
+    for i in 0..traces.len() {
+        if traces[i].id == id {
+            return i.to_i64()
+        }
+    }
+    -1i64
+}
+
+fn root_trace_id(traces: Vec<Trace>, id: i64) -> i64 {
+    let cur: i64 = id
+    let steps: u64 = 0
+    while steps < 64u64 {
+        let pos: i64 = find_trace_pos(traces, cur)
+        if pos < 0 {
+            return cur
+        }
+        let parent: i64 = traces[pos.to_u64()].parent_trace_id
+        if parent <= 0 || parent == cur {
+            return cur
+        }
+        cur = parent
+        steps += 1u64
+    }
+    cur
+}
+
+fn group_key_for(traces: Vec<Trace>, t: Trace) -> str {
+    if t.otel_trace_id.len() > 0 {
+        return "otel:${t.otel_trace_id}"
+    }
+    let root: i64 = root_trace_id(traces, t.id)
+    "trace:${root}"
+}
+
+fn contains_str(items: Vec<str>, value: str) -> bool {
+    for s in items {
+        if s == value {
+            return true
+        }
+    }
+    false
+}
+
+fn root_span_of(spans: Vec<Trace>) -> Trace {
+    let best: i64 = -1i64
+    let best_start: i64 = 0i64
+    for i in 0..spans.len() {
+        let t: Trace = spans[i].clone()
+        let parent_local: bool = false
+        if t.parent_span_id.len() > 0 {
+            for j in 0..spans.len() {
+                if j != i && spans[j].span_id == t.parent_span_id {
+                    parent_local = true
+                    break
+                }
+            }
+        } else if t.parent_trace_id > 0 && find_trace_pos(spans, t.parent_trace_id) >= 0 {
+            parent_local = true
+        }
+        if !parent_local {
+            let st: i64 = span_start(t)
+            if best < 0 || st < best_start || (st == best_start && t.id < spans[best.to_u64()].id) {
+                best = i.to_i64()
+                best_start = st
+            }
+        }
+    }
+    if best >= 0 {
+        return spans[best.to_u64()].clone()
+    }
+    spans[0].clone()
+}
+
+fn summarize_group(key: str, spans: Vec<Trace>) -> WaterfallSummary {
+    let min_start: i64 = 0
+    let max_end: i64 = 0
+    let cost_micro: i64 = 0
+    let error: bool = false
+    let models: Vec<str> = []
+    let sources: Vec<str> = []
+    let otel_id: str = ""
+    let first: bool = true
+    for i in 0..spans.len() {
+        let t: Trace = spans[i].clone()
+        let st: i64 = span_start(t)
+        let en: i64 = span_end(t)
+        if first || st < min_start {
+            min_start = st
+        }
+        if first || en > max_end {
+            max_end = en
+        }
+        first = false
+        cost_micro += t.cost_micro_usd
+        if t.status_code >= 400 || t.error_message.len() > 0 {
+            error = true
+        }
+        if t.model.len() > 0 && !contains_str(models, t.model) {
+            models.push(t.model.clone())
+        }
+        if t.source.len() > 0 && !contains_str(sources, t.source) {
+            sources.push(t.source.clone())
+        }
+        if otel_id.len() == 0 && t.otel_trace_id.len() > 0 {
+            otel_id = t.otel_trace_id.clone()
+        }
+    }
+    let root: Trace = root_span_of(spans)
+    let root_name: str = if root.span_name.len() > 0 {
+        root.span_name.clone()
+    } else if root.model.len() > 0 {
+        root.model.clone()
+    } else {
+        root.endpoint.clone()
+    }
+    let duration: i64 = if max_end > min_start { max_end - min_start } else { 0i64 }
+    WaterfallSummary {
+        trace_key: key.clone(),
+        otel_trace_id: otel_id,
+        root_span: root_name,
+        root_trace_id: root.id,
+        span_count: spans.len().to_i64(),
+        total_cost_micro_usd: cost_micro,
+        total_cost_usd: micro_to_usd(cost_micro),
+        total_duration_ms: duration,
+        start_ms: min_start,
+        end_ms: max_end,
+        error,
+        models,
+        sources,
+    }
+}
+
+/// Groups traces into waterfalls by OTLP `traceId` or `parent_trace_id` lineage.
+/// Only multi-span groups (2+ spans) are listed, newest first.
+pub fn build_waterfall_list(traces: Vec<Trace>) -> Vec<WaterfallSummary> {
+    let groups: Vec<Group> = []
+    for i in 0..traces.len() {
+        let t: Trace = traces[i].clone()
+        let key: str = group_key_for(traces, t)
+        let placed: bool = for g in 0..groups.len() {
+            if groups[g].key == key {
+                groups[g].spans.push(t.clone())
+                break true
+            }
+        } else { false }
+        if !placed {
+            let spans: Vec<Trace> = [t.clone()]
+            groups.push(Group { key: key.clone(), spans })
+        }
+    }
+    let out: Vec<WaterfallSummary> = []
+    for g in groups {
+        if g.spans.len() >= 2u64 {
+            out.push(summarize_group(g.key, g.spans))
+        }
+    }
+    out.sort_by(|a: WaterfallSummary, b: WaterfallSummary| -> std.Ordering {
+        if a.start_ms > b.start_ms {
+            std.Ordering.Less
+        } else if a.start_ms < b.start_ms {
+            std.Ordering.Greater
+        } else if a.span_count > b.span_count {
+            std.Ordering.Less
+        } else if a.span_count < b.span_count {
+            std.Ordering.Greater
+        } else {
+            std.Ordering.Equal
+        }
+    })
+    out
+}
+
+pub fn waterfall_list_json(traces: Vec<Trace>) -> str {
+    let items: Vec<WaterfallSummary> = build_waterfall_list(traces)
+    std.json.encode(WaterfallEnvelope { waterfalls: items.clone(), count: items.len().to_i64() })
+}
+
+priv fn normalize_key(traces: Vec<Trace>, raw: str) -> str {
+    if raw.starts_with("otel:") || raw.starts_with("trace:") {
+        return raw.clone()
+    }
+    for i in 0..traces.len() {
+        if traces[i].otel_trace_id.len() > 0 && traces[i].otel_trace_id == raw {
+            return "otel:${raw}"
+        }
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(raw)
+    match parsed {
+        .Some(n) => {
+            let pos: i64 = find_trace_pos(traces, n.to_i64())
+            if pos >= 0 {
+                return group_key_for(traces, traces[pos.to_u64()])
+            }
+        }
+        .None => (),
+    }
+    "trace:${raw}"
+}
+
+fn depth_for(parents: Vec<i64>, index: u64) -> i64 {
+    let depth: i64 = 0i64
+    let cur: i64 = parents[index]
+    let steps: u64 = 0
+    while cur >= 0 && steps < 64u64 {
+        depth += 1i64
+        cur = parents[cur.to_u64()]
+        steps += 1u64
+    }
+    depth
+}
+
+/// Builds the ordered parent/child span tree with relative offsets for one
+/// grouped waterfall. Accepts `otel:<traceId>`, `trace:<rootId>`, a raw OTLP
+/// trace id, or a local trace id.
+pub fn build_waterfall_detail(traces: Vec<Trace>, raw_key: str) -> Option<WaterfallDetail> {
+    let target: str = normalize_key(traces, raw_key)
+    let spans: Vec<Trace> = []
+    for i in 0..traces.len() {
+        let t: Trace = traces[i].clone()
+        if group_key_for(traces, t) == target {
+            spans.push(t)
+        }
+    }
+    if spans.len() == 0 {
+        return .None
+    }
+    let n: u64 = spans.len()
+    let parents: Vec<i64> = []
+    for i in 0..n {
+        let t: Trace = spans[i].clone()
+        let p: i64 = -1i64
+        if t.parent_span_id.len() > 0 {
+            for j in 0..n {
+                if j != i && spans[j].span_id == t.parent_span_id {
+                    p = j.to_i64()
+                    break
+                }
+            }
+        }
+        if p < 0 && t.parent_trace_id > 0 {
+            for j in 0..n {
+                if j != i && spans[j].id == t.parent_trace_id {
+                    p = j.to_i64()
+                    break
+                }
+            }
+        }
+        parents.push(p)
+    }
+    let order: Vec<u64> = []
+    for i in 0..n {
+        order.push(i)
+    }
+    order.sort_by(|a: u64, b: u64| -> std.Ordering {
+        let sa: i64 = span_start(spans[a])
+        let sb: i64 = span_start(spans[b])
+        if sa < sb {
+            std.Ordering.Less
+        } else if sa > sb {
+            std.Ordering.Greater
+        } else if spans[a].id < spans[b].id {
+            std.Ordering.Less
+        } else if spans[a].id > spans[b].id {
+            std.Ordering.Greater
+        } else {
+            std.Ordering.Equal
+        }
+    })
+    let pos_of: Vec<i64> = []
+    for i in 0..n {
+        pos_of.push(-1i64)
+    }
+    for pos in 0..n {
+        pos_of[order[pos]] = pos.to_i64()
+    }
+    let min_start: i64 = 0
+    let max_end: i64 = 0
+    let cost_micro: i64 = 0
+    let error: bool = false
+    let otel_id: str = ""
+    for i in 0..n {
+        let t: Trace = spans[i].clone()
+        let st: i64 = span_start(t)
+        let en: i64 = span_end(t)
+        if i == 0 || st < min_start {
+            min_start = st
+        }
+        if i == 0 || en > max_end {
+            max_end = en
+        }
+        cost_micro += t.cost_micro_usd
+        if t.status_code >= 400 || t.error_message.len() > 0 {
+            error = true
+        }
+        if otel_id.len() == 0 && t.otel_trace_id.len() > 0 {
+            otel_id = t.otel_trace_id.clone()
+        }
+    }
+    let children: Vec<i64> = []
+    for i in 0..n {
+        children.push(0i64)
+    }
+    let out_spans: Vec<WaterfallSpan> = []
+    for pos in 0..n {
+        let orig: u64 = order[pos]
+        let t: Trace = spans[orig].clone()
+        let p_orig: i64 = parents[orig]
+        let parent_index: i64 = if p_orig >= 0 { pos_of[p_orig.to_u64()] } else { -1i64 }
+        if parent_index >= 0 {
+            children[parent_index.to_u64()] += 1i64
+        }
+        let st: i64 = span_start(t)
+        let en: i64 = span_end(t)
+        let dur: i64 = if en > st { en - st } else { t.latency_ms }
+        let name: str = if t.span_name.len() > 0 {
+            t.span_name.clone()
+        } else if t.model.len() > 0 {
+            t.model.clone()
+        } else {
+            t.endpoint.clone()
+        }
+        out_spans.push(WaterfallSpan {
+            id: t.id,
+            trace_id: t.otel_trace_id.clone(),
+            span_id: t.span_id.clone(),
+            parent_span_id: t.parent_span_id.clone(),
+            parent_index,
+            name,
+            kind: t.span_kind.clone(),
+            depth: depth_for(parents, orig),
+            start_offset_ms: st - min_start,
+            duration_ms: dur,
+            start_ms: st,
+            end_ms: en,
+            ttft_ms: t.ttft_ms,
+            provider: t.provider.clone(),
+            model: t.model.clone(),
+            status_code: t.status_code,
+            is_error: t.status_code >= 400 || t.error_message.len() > 0,
+            input_tokens: t.input_tokens,
+            output_tokens: t.output_tokens,
+            cached_tokens: t.cached_tokens,
+            cost_micro_usd: t.cost_micro_usd,
+            cost_usd: t.cost_usd.clone(),
+            request_body: t.request_body.clone(),
+            response_body: t.response_body.clone(),
+            error_message: t.error_message.clone(),
+            child_count: 0i64,
+        })
+    }
+    for pos in 0..out_spans.len() {
+        out_spans[pos].child_count = children[pos]
+    }
+    let root_idx: u64 = if out_spans.len() > 0 { 0u64 } else { 0u64 }
+    let root_name: str = if out_spans.len() > 0 { out_spans[root_idx].name.clone() } else { "" }
+    let root_id: i64 = if out_spans.len() > 0 { out_spans[root_idx].id } else { 0i64 }
+    let duration: i64 = if max_end > min_start { max_end - min_start } else { 0i64 }
+    .Some(WaterfallDetail {
+        trace_key: target,
+        otel_trace_id: otel_id,
+        root_span: root_name,
+        root_trace_id: root_id,
+        span_count: out_spans.len().to_i64(),
+        total_cost_micro_usd: cost_micro,
+        total_cost_usd: micro_to_usd(cost_micro),
+        total_duration_ms: duration,
+        start_ms: min_start,
+        end_ms: max_end,
+        error,
+        spans: out_spans,
+    })
+}
+
+pub fn waterfall_detail_json(traces: Vec<Trace>, raw_key: str) -> Option<str> {
+    match build_waterfall_detail(traces, raw_key) {
+        .Some(d) => .Some(std.json.encode(d)),
+        .None => .None,
+    }
+}

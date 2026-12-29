@@ -12,6 +12,7 @@ import http.client
 import json
 import os
 import pathlib
+import select
 import shutil
 import socket
 import statistics
@@ -591,6 +592,259 @@ def main() -> int:
         check(fuzzy_model["fields"][0] == "model", "fuzzy model match reports the model field snippet")
         check("fuzzy=1" in home_text and "Replay" in home_text and "Diff" in home_text, "Web Studio exposes diff, replay and fuzzy search UI")
         check(not any(secret in fuzzy_raw for secret in (SECRET, ANTHROPIC_SECRET)), "fuzzy search responses contain no secrets")
+
+        # ===== Milestone 3: OTLP ingest, waterfalls, MCP, Waterfall Studio =====
+        otlp_secret = "sk-otlp-secret-1234567890"
+        base_ms = int(time.time() * 1000) - 5000
+        base_ns = base_ms * 1_000_000
+        otel_trace_id = "4bf92f3577b34da6a3ce929d0e0e4736"
+
+        def otlp_attr(key, value):
+            if isinstance(value, bool):
+                val = {"boolValue": value}
+            elif isinstance(value, int):
+                val = {"intValue": str(value)}
+            else:
+                val = {"stringValue": str(value)}
+            return {"key": key, "value": val}
+
+        otlp_payload = {
+            "resourceSpans": [
+                {
+                    "resource": {"attributes": [otlp_attr("service.name", "tracecask-e2e-agent")]},
+                    "scopeSpans": [
+                        {
+                            "scope": {"name": "e2e-agent", "version": "1.0.0"},
+                            "spans": [
+                                {
+                                    "traceId": otel_trace_id,
+                                    "spanId": "00f067aa0ba902b7",
+                                    "parentSpanId": "",
+                                    "name": "agent.run",
+                                    "kind": 1,
+                                    "startTimeUnixNano": str(base_ns),
+                                    "endTimeUnixNano": str(base_ns + 1_200_000_000),
+                                    "status": {"code": 1},
+                                    "attributes": [
+                                        otlp_attr("gen_ai.system", "openai"),
+                                        otlp_attr("gen_ai.request.model", "gpt-4o"),
+                                        otlp_attr("gen_ai.usage.input_tokens", 1000),
+                                        otlp_attr("gen_ai.usage.output_tokens", 500),
+                                        otlp_attr("gen_ai.usage.cache_read_input_tokens", 200),
+                                        otlp_attr("gen_ai.prompt", f"agent root prompt with {otlp_secret}"),
+                                        otlp_attr("gen_ai.completion", "root agent completed"),
+                                        otlp_attr("session.id", "otlp-session-1"),
+                                    ],
+                                },
+                                {
+                                    "traceId": otel_trace_id,
+                                    "spanId": "b7ad6b7169203331",
+                                    "parentSpanId": "00f067aa0ba902b7",
+                                    "name": "llm.chat",
+                                    "kind": 3,
+                                    "startTimeUnixNano": str(base_ns + 100_000_000),
+                                    "endTimeUnixNano": str(base_ns + 500_000_000),
+                                    "attributes": [
+                                        otlp_attr("llm.model_name", "gpt-4o-mini"),
+                                        otlp_attr("llm.token_count.prompt", 1000),
+                                        otlp_attr("llm.token_count.completion", 250),
+                                        otlp_attr("llm.token_count.prompt_details.cache_read", 200),
+                                        otlp_attr("gen_ai.ttft_ms", 150),
+                                        otlp_attr("input.value", f"child alpha prompt with {otlp_secret}"),
+                                        otlp_attr("output.value", "child alpha answer"),
+                                    ],
+                                },
+                                {
+                                    "traceId": otel_trace_id,
+                                    "spanId": "a1b2c3d4e5f60718",
+                                    "parentSpanId": "b7ad6b7169203331",
+                                    "name": "tool.search",
+                                    "kind": 1,
+                                    "startTimeUnixNano": str(base_ns + 500_000_000),
+                                    "endTimeUnixNano": str(base_ns + 850_000_000),
+                                    "attributes": [
+                                        otlp_attr("gen_ai.request.model", "claude-sonnet-4-5"),
+                                        otlp_attr("gen_ai.usage.input_tokens", 1000),
+                                        otlp_attr("gen_ai.usage.output_tokens", 500),
+                                        otlp_attr("input.value", "tool search input"),
+                                        otlp_attr("output.value", "tool search result"),
+                                    ],
+                                },
+                                {
+                                    "traceId": otel_trace_id,
+                                    "spanId": "9f8e7d6c5b4a3210",
+                                    "parentSpanId": "00f067aa0ba902b7",
+                                    "name": "tool.fetch",
+                                    "kind": 1,
+                                    "startTimeUnixNano": str(base_ns + 900_000_000),
+                                    "endTimeUnixNano": str(base_ns + 1_100_000_000),
+                                    "attributes": [
+                                        otlp_attr("gen_ai.request.model", "gpt-4o-mini"),
+                                        otlp_attr("gen_ai.usage.input_tokens", 100),
+                                        otlp_attr("gen_ai.usage.output_tokens", 50),
+                                        otlp_attr("output.value", "parallel tool fetch result"),
+                                    ],
+                                },
+                            ],
+                        }
+                    ],
+                }
+            ]
+        }
+        status, _, otlp_raw = http_request(
+            port, "POST", "/v1/traces", json_bytes(otlp_payload), {"Content-Type": "application/json"}
+        )
+        check(status == 200 and json.loads(otlp_raw.decode("utf-8")).get("partialSuccess") == {}, "POST /v1/traces accepts OTLP/HTTP JSON and returns 200 partialSuccess")
+        check(otlp_secret not in otlp_raw.decode("utf-8"), "OTLP response never echoes secrets")
+        status, _, alias_raw = http_request(
+            port, "POST", "/otlp/v1/traces",
+            json_bytes({"resourceSpans": []}), {"Content-Type": "application/json"},
+        )
+        check(status == 200 and json.loads(alias_raw.decode("utf-8")).get("partialSuccess") == {}, "POST /otlp/v1/traces alias accepts OTLP JSON")
+        status, _, bad_raw = http_request(
+            port, "POST", "/v1/traces", b"{bad json", {"Content-Type": "application/json"}
+        )
+        check(status == 400 and json.loads(bad_raw.decode("utf-8")).get("error", {}).get("type") == "bad_request", "malformed OTLP JSON returns clean HTTP 400")
+
+        _, otlp_list, otlp_list_raw = get_json(port, "/api/traces?source=otlp&limit=50")
+        otlp_traces = otlp_list["traces"]
+        check(len(otlp_traces) == 4, "four OTLP spans are persisted with source=otlp")
+        by_span = {t["span_id"]: t for t in otlp_traces}
+        s_root = by_span.get("00f067aa0ba902b7")
+        s_llm = by_span.get("b7ad6b7169203331")
+        s_tool = by_span.get("a1b2c3d4e5f60718")
+        s_fetch = by_span.get("9f8e7d6c5b4a3210")
+        check(all(x is not None for x in (s_root, s_llm, s_tool, s_fetch)), "OTLP spans expose span_id and otel_trace_id fields")
+        check(s_root["otel_trace_id"] == otel_trace_id and s_root["span_name"] == "agent.run" and s_root["span_kind"] == "internal", "OTLP span metadata is extracted")
+        check(s_root["cost_usd"] == "0.007250" and s_root["cost_micro_usd"] == 7250, "OTLP root gpt-4o exact decimal cost is 0.007250")
+        check(s_llm["model"] == "gpt-4o-mini" and s_llm["cost_usd"] == "0.000285" and s_llm["cost_micro_usd"] == 285, "OTLP OpenInference llm.* attrs compute exact gpt-4o-mini cost")
+        check(s_tool["model"] == "claude-sonnet-4-5" and s_tool["provider"] == "anthropic" and s_tool["cost_usd"] == "0.010500", "OTLP gen_ai.* attrs compute exact claude-sonnet-4-5 cost")
+        check(s_fetch["cost_usd"] == "0.000045" and s_fetch["cost_micro_usd"] == 45, "OTLP parallel tool span exact cost is 0.000045")
+        check(s_root["input_tokens"] == 1000 and s_root["output_tokens"] == 500 and s_root["cached_tokens"] == 200, "OTLP token and cache counts parsed")
+        check(s_root["parent_span_id"] == "" and s_llm["parent_span_id"] == "00f067aa0ba902b7" and s_tool["parent_span_id"] == "b7ad6b7169203331", "OTLP parent/child span links are stored")
+        check(s_root["start_ms"] == base_ms and s_root["end_ms"] == base_ms + 1200 and s_root["latency_ms"] == 1200, "OTLP millisecond start/end timing is exact")
+        check("[REDACTED]" in s_root["request_body"] and otlp_secret not in s_root["request_body"], "OTLP root prompt is redacted")
+        check("[REDACTED]" in s_llm["request_body"] and otlp_secret not in s_llm["request_body"], "OTLP OpenInference input.value is redacted")
+        check(s_llm["ttft_ms"] == 150, "OTLP TTFT attribute is captured for waterfall markers")
+        check(s_root["source"] == "otlp" and s_llm["source"] == "otlp", "OTLP traces are tagged source=otlp")
+        for f in tmpdir.glob("traces.db*"):
+            check(otlp_secret.encode() not in f.read_bytes(), f"OTLP secret absent from {f.name}")
+
+        wf_status, wf_list, wf_list_raw = get_json(port, "/api/waterfalls")
+        check(wf_status == 200 and "waterfalls" in wf_list, "GET /api/waterfalls returns grouped waterfalls")
+        wf = next((w for w in wf_list["waterfalls"] if w.get("otel_trace_id") == otel_trace_id), None)
+        check(wf is not None, "OTLP trace appears in the waterfall list")
+        check(wf["trace_key"] == f"otel:{otel_trace_id}" and wf["span_count"] == 4, "waterfall summary reports span count and trace key")
+        check(wf["root_span"] == "agent.run" and wf["root_trace_id"] == s_root["id"], "waterfall summary identifies the root span")
+        check(wf["total_cost_micro_usd"] == 18080 and wf["total_cost_usd"] == "0.018080", "waterfall summary sums exact USD costs")
+        check(wf["total_duration_ms"] == 1200 and wf["error"] is False, "waterfall summary reports total duration and error badge")
+        lineage_wf = next((w for w in wf_list["waterfalls"] if w.get("trace_key") == f"trace:{t_openai['id']}"), None)
+        check(lineage_wf is not None and lineage_wf["span_count"] >= 2, "parent_trace_id replay lineage is grouped as a waterfall")
+
+        wfd_status, wfd, wfd_raw = get_json(port, f"/api/waterfalls/{otel_trace_id}")
+        check(wfd_status == 200 and wfd["span_count"] == 4 and len(wfd["spans"]) == 4, "GET /api/waterfalls/:trace_key returns ordered spans")
+        spans = wfd["spans"]
+        check([sp["name"] for sp in spans] == ["agent.run", "llm.chat", "tool.search", "tool.fetch"], "waterfall spans are ordered by start time")
+        check([sp["depth"] for sp in spans] == [0, 1, 2, 1], "waterfall depths reflect parent/child hierarchy")
+        check([sp["parent_index"] for sp in spans] == [-1, 0, 1, 0], "waterfall parent indices match span parents")
+        check([sp["start_offset_ms"] for sp in spans] == [0, 100, 500, 900], "waterfall relative start offsets are accurate")
+        check([sp["duration_ms"] for sp in spans] == [1200, 400, 350, 200], "waterfall span durations are accurate")
+        check(spans[0]["child_count"] == 2 and spans[1]["child_count"] == 1 and spans[1]["ttft_ms"] == 150, "waterfall child counts and TTFT markers are exposed")
+        check(spans[0]["cost_usd"] == "0.007250" and spans[1]["cost_usd"] == "0.000285" and spans[2]["cost_usd"] == "0.010500" and spans[3]["cost_usd"] == "0.000045", "waterfall spans carry exact per-span USD costs")
+        check(spans[0]["request_body"].startswith("agent root prompt") and "[REDACTED]" in spans[0]["request_body"], "waterfall payloads are redacted")
+        check(otlp_secret not in wfd_raw and otlp_secret not in wf_list_raw, "waterfall API responses contain no secrets")
+        wfd_alias_status, _, _ = http_request(port, "GET", f"/api/waterfalls/otel:{otel_trace_id}")
+        check(wfd_alias_status == 200, "GET /api/waterfalls/otel:<traceId> accepts the prefixed key")
+
+        # Built-in MCP stdio server
+        mcp_out_raw = []
+        mcp_proc = subprocess.Popen(
+            [str(BINARY), "mcp", "--db", str(db_path)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=str(ROOT),
+        )
+
+        def mcp_send(obj, expect_response=True):
+            mcp_proc.stdin.write((json.dumps(obj) + "\n").encode("utf-8"))
+            mcp_proc.stdin.flush()
+            if not expect_response:
+                return None
+            ready, _, _ = select.select([mcp_proc.stdout], [], [], 6.0)
+            if not ready:
+                raise AssertionError(f"MCP server timed out answering {obj.get('method')}")
+            line = mcp_proc.stdout.readline()
+            if not line:
+                raise AssertionError("MCP server closed stdout unexpectedly")
+            text = line.decode("utf-8")
+            mcp_out_raw.append(text)
+            return json.loads(text)
+
+        def mcp_tool(rid, name, args):
+            resp = mcp_send({"jsonrpc": "2.0", "id": rid, "method": "tools/call", "params": {"name": name, "arguments": args}})
+            check(resp.get("id") == rid and "result" in resp, f"MCP tools/call {name} returns a JSON-RPC result")
+            text = resp["result"]["content"][0]["text"]
+            return resp, json.loads(text)
+
+        init_resp = mcp_send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}})
+        check(init_resp.get("jsonrpc") == "2.0" and init_resp["result"]["serverInfo"]["name"] == "tracecask", "MCP initialize returns serverInfo tracecask")
+        check(init_resp["result"]["protocolVersion"] == "2024-11-05" and "tools" in init_resp["result"]["capabilities"], "MCP initialize advertises tool capability")
+        mcp_send({"jsonrpc": "2.0", "method": "notifications/initialized"}, expect_response=False)
+        tools_resp = mcp_send({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        tools_resp2 = mcp_send({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
+        check(tools_resp.get("id") == 2 and tools_resp2.get("id") == 3, "MCP notifications produce no extra stdout lines")
+        tool_names = [t["name"] for t in tools_resp["result"]["tools"]]
+        check(sorted(tool_names) == sorted(["get_spend_summary", "search_traces", "inspect_trace", "get_slowest_calls", "set_budget_cap"]), "MCP tools/list exposes all five tools")
+
+        _, spend = mcp_tool(4, "get_spend_summary", {})
+        check(spend["total_requests"] == 13, "MCP get_spend_summary reports the exact request count")
+        check(spend["total_cost_micro_usd"] > 0 and spend["total_cost_usd"].startswith("0."), "MCP get_spend_summary reports exact total cost")
+        check("budget" in spend and "models" in spend and "providers" in spend, "MCP get_spend_summary includes budget and breakdowns")
+        check(len(spend["models"]) >= 3, "MCP get_spend_summary lists per-model breakdown")
+
+        _, search = mcp_tool(5, "search_traces", {"query": "alpha", "limit": 5})
+        check(search["matched"] >= 1 and len(search["hits"]) >= 1, "MCP search_traces returns ranked hits")
+        hit_texts = [json.dumps(h) for h in search["hits"]]
+        check(any("[REDACTED]" in h["snippet"] for h in search["hits"]) or any("[REDACTED]" in t for t in hit_texts), "MCP search_traces snippets are redacted")
+        check(all(otlp_secret not in t for t in hit_texts), "MCP search_traces never leaks secrets")
+
+        _, inspected = mcp_tool(6, "inspect_trace", {"id": s_root["id"]})
+        check(inspected["id"] == s_root["id"] and inspected["otel_trace_id"] == otel_trace_id, "MCP inspect_trace returns the requested trace")
+        check("[REDACTED]" in inspected["request_body"] and otlp_secret not in json.dumps(inspected), "MCP inspect_trace payload is redacted")
+
+        _, inspected_wf = mcp_tool(7, "inspect_trace", {"otel_trace_id": otel_trace_id})
+        check(inspected_wf["span_count"] == 4 and [sp["depth"] for sp in inspected_wf["spans"]] == [0, 1, 2, 1], "MCP inspect_trace returns the full waterfall by OTLP trace id")
+        check(otlp_secret not in json.dumps(inspected_wf), "MCP inspect_trace waterfall contains no secrets")
+
+        _, slowest = mcp_tool(8, "get_slowest_calls", {"limit": 3, "metric": "latency"})
+        check(len(slowest["calls"]) == 3 and slowest["metric"] == "latency", "MCP get_slowest_calls respects limit and metric")
+        latencies = [c["latency_ms"] for c in slowest["calls"]]
+        check(latencies == sorted(latencies, reverse=True) and latencies[0] >= 1000, "MCP get_slowest_calls sorts by latency descending")
+        check(all("cost_usd" in c and "model" in c for c in slowest["calls"]), "MCP get_slowest_calls includes exact cost and model")
+
+        _, budget_on = mcp_tool(9, "set_budget_cap", {"daily_budget_usd": 25.5})
+        check(budget_on["enabled"] is True and budget_on["daily_budget_usd"] == "25.500000", "MCP set_budget_cap arms the daily cap")
+        _, budget_http, _ = get_json(port, "/api/budget")
+        check(budget_http["enabled"] is True and budget_http["daily_budget_usd"] == "25.500000", "MCP set_budget_cap persists to SQLite")
+        _, budget_off = mcp_tool(10, "set_budget_cap", {"daily_budget_usd": 0})
+        check(budget_off["enabled"] is False, "MCP set_budget_cap with 0 disables the guardrail")
+        status, _, _ = http_request(port, "POST", "/api/budget", json_bytes({"daily_budget_usd": "10.00", "budget_enabled": False}), {"Content-Type": "application/json"})
+        check(status == 200, "budget restored after MCP cap test")
+
+        mcp_proc.stdin.close()
+        mcp_rc = mcp_proc.wait(timeout=6)
+        mcp_stderr = mcp_proc.stderr.read().decode("utf-8", "replace")
+        check(mcp_rc == 0, f"tracecask mcp exits 0 on EOF ({mcp_rc})")
+        check(mcp_stderr.strip() == "", "tracecask mcp emits no stderr diagnostics during clean tool calls")
+        mcp_joined = "".join(mcp_out_raw)
+        check(otlp_secret not in mcp_joined and SECRET not in mcp_joined and ANTHROPIC_SECRET not in mcp_joined, "MCP stdout contains no secrets")
+        check(all(line.startswith("{") for line in mcp_joined.splitlines() if line.strip()), "MCP stdout is pure newline-delimited JSON-RPC")
+
+        _, home_headers2, home_data2 = http_request(port, "GET", "/")
+        home_text2 = home_data2.decode("utf-8", "replace")
+        check("Waterfall" in home_text2 and "section-waterfall" in home_text2 and "/api/waterfalls" in home_text2, "Web Studio serves the Waterfall tab")
+        check("gantt-svg" in home_text2 and "start_offset_ms" in home_text2, "Waterfall tab renders the inline SVG Gantt timeline")
+        check("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT" in home_text2 and "/v1/traces" in home_text2, "Quick Connect includes the OTLP endpoint snippet")
+        check("claude mcp add tracecask -- tracecask mcp" in home_text2, "Quick Connect includes the MCP setup snippet")
+        check("script src=\"http" not in home_text2 and "href=\"http" not in home_text2, "Waterfall Studio keeps zero external CDN dependencies")
 
         # Idle footprint
         time.sleep(1.0)

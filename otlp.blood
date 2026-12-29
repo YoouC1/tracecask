@@ -1,0 +1,458 @@
+namespace tracecask
+
+/// One span extracted from an OTLP/HTTP JSON `ExportTraceServiceRequest`.
+pub struct OtlpSpan {
+    pub trace_id: str = "",
+    pub span_id: str = "",
+    pub parent_span_id: str = "",
+    pub name: str = "",
+    pub kind: str = "",
+    pub start_ms: i64 = 0,
+    pub end_ms: i64 = 0,
+    pub latency_ms: i64 = 0,
+    pub ttft_ms: i64 = 0,
+    pub model: str = "",
+    pub provider: str = "",
+    pub input_tokens: u64 = 0,
+    pub output_tokens: u64 = 0,
+    pub cached_tokens: u64 = 0,
+    pub prompt_text: str = "",
+    pub completion_text: str = "",
+    pub attributes_json: str = "",
+    pub status_code: i64 = 200,
+    pub error_message: str = "",
+    pub session_id: str = "",
+    pub is_error: bool = false,
+}
+
+pub struct OtlpParseResult {
+    pub ok: bool = false,
+    pub error: str = "",
+    pub spans: Vec<OtlpSpan> = [],
+}
+
+pub struct OtlpIngestResult {
+    pub ok: bool = false,
+    pub error: str = "",
+    pub spans_received: i64 = 0,
+    pub spans_ingested: i64 = 0,
+    pub duplicates: i64 = 0,
+    pub saved: Vec<Trace> = [],
+}
+
+priv struct Attr {
+    key: str,
+    text: str,
+}
+
+priv fn jparse(text: str) -> Option<std.json.Value> {
+    match (try std.json.decode_value_bytes(text, 128u64)) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+priv fn jobj_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys[i] == key {
+                    return .Some(values[i].clone())
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+fn jstr_of(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        .Number { value } => value.text.clone(),
+        .Bool { value } => if value { "true" } else { "false" },
+        .Null => "",
+        _ => std.text.show(v),
+    }
+}
+
+priv fn jobj_str(v: std.json.Value, key: str) -> str {
+    match jobj_get(v, key) {
+        .Some(x) => jstr_of(x),
+        .None => "",
+    }
+}
+
+priv fn jobj_u64(v: std.json.Value, key: str) -> u64 {
+    match jobj_get(v, key) {
+        .Some(x) => parse_num_text(jstr_of(x)),
+        .None => 0u64,
+    }
+}
+
+fn parse_num_text(s: str) -> u64 {
+    let t: str = s.trim()
+    if t.len() == 0 {
+        return 0u64
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(t)
+    match parsed {
+        .Some(v) => v,
+        .None => {
+            let f: f64 = std.num.parse_f64(t) ?? 0.0
+            if f > 0.0 { f.to_u64() } else { 0u64 }
+        }
+    }
+}
+
+priv fn attr_value_text(v: std.json.Value) -> str {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let k: str = keys[i].clone()
+                if k == "stringValue" || k == "intValue" || k == "doubleValue" || k == "boolValue" {
+                    return jstr_of(values[i].clone())
+                }
+                if k == "arrayValue" || k == "kvlistValue" {
+                    return std.text.show(v)
+                }
+            }
+            std.text.show(v)
+        }
+        _ => jstr_of(v),
+    }
+}
+
+priv fn collect_attrs_from(container: Option<std.json.Value>, mut out: Vec<Attr>) {
+    match container {
+        .Some(attrs_val) => {
+            let items: Vec<std.json.Value> = match attrs_val {
+                .List { items } => {
+                    let res: Vec<std.json.Value> = []
+                    for i in 0..items.len() {
+                        res.push(items.get(i).clone())
+                    }
+                    res
+                }
+                _ => [],
+            }
+            for a in items {
+                let key: str = jobj_str(a, "key")
+                if key.len() == 0 {
+                    continue
+                }
+                match jobj_get(a, "value") {
+                    .Some(val) => out.push(Attr { key: key.clone(), text: attr_value_text(val) }),
+                    .None => (),
+                }
+            }
+        }
+        .None => (),
+    }
+}
+
+fn attr_lookup(attrs: Vec<Attr>, keys: Vec<str>) -> str {
+    for k in keys {
+        for a in attrs {
+            if a.key == k {
+                return a.text.clone()
+            }
+        }
+    }
+    ""
+}
+
+fn attr_u64(attrs: Vec<Attr>, keys: Vec<str>) -> u64 {
+    parse_num_text(attr_lookup(attrs, keys))
+}
+
+fn attrs_to_json(attrs: Vec<Attr>) -> str {
+    let out: str = std.text.with_capacity(256u64)
+    out.push("{")
+    let first: bool = true
+    for a in attrs {
+        if !first {
+            out.push(",")
+        }
+        first = false
+        out.push(std.text.show(std.json.Value.Str { value: a.key.clone() }))
+        out.push(":")
+        out.push(std.text.show(std.json.Value.Str { value: a.text.clone() }))
+    }
+    out.push("}")
+    out
+}
+
+fn span_kind_label(v: std.json.Value) -> str {
+    let raw: str = ""
+    match v {
+        .Number { value } => raw = value.text.clone(),
+        .Str { value } => raw = value.clone(),
+        _ => (),
+    }
+    if raw.len() == 0 {
+        return ""
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(raw.trim())
+    match parsed {
+        .Some(n) => match n {
+            1u64 => "internal",
+            2u64 => "server",
+            3u64 => "client",
+            4u64 => "producer",
+            5u64 => "consumer",
+            _ => "unspecified",
+        },
+        .None => raw,
+    }
+}
+
+fn infer_provider(model: str, system: str) -> str {
+    let sys: str = std.text.lower(system.trim())
+    if sys.len() > 0 {
+        return sys
+    }
+    let m: str = std.text.lower(model)
+    if m.contains("claude") {
+        return "anthropic"
+    }
+    if m.contains("gpt") || m.contains("o1") || m.contains("o3") || m.contains("o4") {
+        return "openai"
+    }
+    if m.contains("grok") {
+        return "xai"
+    }
+    if m.contains("gemini") {
+        return "google"
+    }
+    if m.starts_with("ollama/") {
+        return "ollama"
+    }
+    "otlp"
+}
+
+priv fn parse_span(span: std.json.Value, resource_attrs: Vec<Attr>) -> OtlpSpan {
+    let attrs: Vec<Attr> = []
+    collect_attrs_from(jobj_get(span, "attributes"), mut attrs)
+    for a in resource_attrs {
+        attrs.push(a.clone())
+    }
+    let trace_id: str = jobj_str(span, "traceId")
+    let span_id: str = jobj_str(span, "spanId")
+    let parent_span_id: str = jobj_str(span, "parentSpanId")
+    let name: str = jobj_str(span, "name")
+    let kind: str = span_kind_label(jobj_get(span, "kind") ?? std.json.Value.Null)
+    let start_ns: u64 = jobj_u64(span, "startTimeUnixNano")
+    let end_ns: u64 = jobj_u64(span, "endTimeUnixNano")
+    let start_ms: i64 = (start_ns / 1_000_000u64).to_i64()
+    let end_ms: i64 = (end_ns / 1_000_000u64).to_i64()
+    let latency: i64 = if end_ms > start_ms { end_ms - start_ms } else { 0i64 }
+    let ttft: u64 = attr_u64(attrs, ["gen_ai.ttft_ms", "llm.time_to_first_token_ms", "ttft_ms"])
+    let resp_model: str = attr_lookup(attrs, ["gen_ai.response.model"])
+    let req_model: str = attr_lookup(attrs, ["gen_ai.request.model"])
+    let llm_model: str = attr_lookup(attrs, ["llm.model_name"])
+    let model: str = if resp_model.len() > 0 {
+        resp_model.clone()
+    } else if req_model.len() > 0 {
+        req_model.clone()
+    } else {
+        llm_model.clone()
+    }
+    let system: str = attr_lookup(attrs, ["gen_ai.system", "llm.provider", "gen_ai.provider.name"])
+    let provider: str = infer_provider(model, system)
+    let input_tokens: u64 = attr_u64(attrs, ["gen_ai.usage.input_tokens", "gen_ai.usage.prompt_tokens", "llm.token_count.prompt", "input_tokens"])
+    let output_tokens: u64 = attr_u64(attrs, ["gen_ai.usage.output_tokens", "gen_ai.usage.completion_tokens", "llm.token_count.completion", "output_tokens"])
+    let cached_tokens: u64 = attr_u64(attrs, ["gen_ai.usage.cache_read_input_tokens", "gen_ai.usage.cached_tokens", "llm.token_count.prompt_details.cache_read", "llm.token_count.cache_read", "cached_tokens"])
+    let prompt: str = attr_lookup(attrs, ["gen_ai.prompt", "gen_ai.prompt.0.content", "llm.input_messages.0.message.content", "llm.prompts", "input.value"])
+    let completion: str = attr_lookup(attrs, ["gen_ai.completion", "gen_ai.completion.0.content", "llm.output_messages.0.message.content", "llm.response", "output.value"])
+    let session_id: str = attr_lookup(attrs, ["gen_ai.conversation.id", "session.id", "session_id"])
+    let status_obj: std.json.Value = jobj_get(span, "status") ?? std.json.Value.Null
+    let status_num: u64 = jobj_u64(status_obj, "code")
+    let status_msg: str = jobj_str(status_obj, "message")
+    let is_error: bool = status_num == 2u64 || status_msg.len() > 0
+    let status_code: i64 = if is_error { 500i64 } else { 200i64 }
+    OtlpSpan {
+        trace_id: trace_id.clone(),
+        span_id: span_id.clone(),
+        parent_span_id,
+        name: name.clone(),
+        kind,
+        start_ms,
+        end_ms,
+        latency_ms: latency,
+        ttft_ms: ttft.to_i64(),
+        model,
+        provider,
+        input_tokens,
+        output_tokens,
+        cached_tokens,
+        prompt_text: prompt,
+        completion_text: completion,
+        attributes_json: attrs_to_json(attrs),
+        status_code,
+        error_message: status_msg,
+        session_id: if session_id.len() > 0 { session_id } else { trace_id },
+        is_error,
+    }
+}
+
+/// Parses an OTLP/HTTP JSON `ExportTraceServiceRequest` into flat spans.
+pub fn parse_otlp_json(body: str) -> OtlpParseResult {
+    let root: std.json.Value = match jparse(body) {
+        .Some(v) => v,
+        .None => return OtlpParseResult { ok: false, error: "malformed JSON body", spans: [] },
+    }
+    let resource_spans_val: std.json.Value = match jobj_get(root, "resourceSpans") {
+        .Some(v) => v,
+        .None => match jobj_get(root, "resource_spans") {
+            .Some(v) => v,
+            .None => return OtlpParseResult { ok: false, error: "missing resourceSpans", spans: [] },
+        },
+    }
+    let resource_spans: Vec<std.json.Value> = match resource_spans_val {
+        .List { items } => {
+            let res: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                res.push(items.get(i).clone())
+            }
+            res
+        }
+        _ => return OtlpParseResult { ok: false, error: "resourceSpans must be an array", spans: [] },
+    }
+    let out: Vec<OtlpSpan> = []
+    for rs in resource_spans {
+        let resource_attrs: Vec<Attr> = []
+        match jobj_get(rs, "resource") {
+            .Some(res_val) => collect_attrs_from(jobj_get(res_val, "attributes"), mut resource_attrs),
+            .None => (),
+        }
+        let scope_val: std.json.Value = match jobj_get(rs, "scopeSpans") {
+            .Some(v) => v,
+            .None => jobj_get(rs, "scope_spans") ?? std.json.Value.List { items: std.buf.new<std.json.Value>() },
+        }
+        let scope_spans: Vec<std.json.Value> = match scope_val {
+            .List { items } => {
+                let res: Vec<std.json.Value> = []
+                for i in 0..items.len() {
+                    res.push(items.get(i).clone())
+                }
+                res
+            }
+            _ => [],
+        }
+        for ss in scope_spans {
+            match jobj_get(ss, "spans") {
+                .Some(spans_val) => match spans_val {
+                    .List { items } => {
+                        for j in 0..items.len() {
+                            out.push(parse_span(items.get(j).clone(), resource_attrs))
+                        }
+                    }
+                    _ => (),
+                },
+                .None => (),
+            }
+        }
+    }
+    OtlpParseResult { ok: true, error: "", spans: out }
+}
+
+fn span_to_trace(span: OtlpSpan, redaction_on: bool, cost: CostEstimate) -> Trace {
+    let payload_req: str = if span.prompt_text.len() > 0 { span.prompt_text.clone() } else { span.attributes_json.clone() }
+    let payload_resp: str = if span.completion_text.len() > 0 {
+        span.completion_text.clone()
+    } else if span.error_message.len() > 0 {
+        span.error_message.clone()
+    } else {
+        ""
+    }
+    let started: i64 = if span.start_ms > 0 { span.start_ms } else { 0i64 }
+    Trace {
+        created_at_ms: started,
+        provider: span.provider.clone(),
+        model: span.model.clone(),
+        endpoint: "/v1/traces",
+        method: "POST",
+        status_code: span.status_code,
+        is_stream: false,
+        ttft_ms: span.ttft_ms,
+        latency_ms: if span.latency_ms > 0 { span.latency_ms } else { 1i64 },
+        input_tokens: span.input_tokens.to_i64(),
+        output_tokens: span.output_tokens.to_i64(),
+        cached_tokens: span.cached_tokens.to_i64(),
+        cost_micro_usd: cost.micro_usd,
+        cost_usd: cost.cost_usd.clone(),
+        session_id: span.session_id.clone(),
+        request_headers_json: "{}",
+        request_body: redact_payload(redaction_on, payload_req),
+        response_headers_json: "{}",
+        response_body: redact_payload(redaction_on, payload_resp),
+        error_message: redact_payload(redaction_on, span.error_message),
+        parent_trace_id: 0i64,
+        source: "otlp",
+        external_id: span.span_id.clone(),
+        otel_trace_id: span.trace_id.clone(),
+        span_id: span.span_id.clone(),
+        parent_span_id: span.parent_span_id.clone(),
+        span_name: span.name.clone(),
+        span_kind: span.kind.clone(),
+        start_ms: span.start_ms,
+        end_ms: span.end_ms,
+    }
+}
+
+/// Parses and persists every span in an OTLP/HTTP JSON request. Payloads are
+/// redacted, costs are computed with exact decimal pricing, and spans are
+/// deduplicated by `spanId`.
+pub fn ingest_otlp(db_path: str, body: str) -> OtlpIngestResult needs { std.sys.Fs, std.sys.Clock } {
+    let parsed: OtlpParseResult = parse_otlp_json(body)
+    if !parsed.ok {
+        return OtlpIngestResult { ok: false, error: parsed.error, spans_received: 0, spans_ingested: 0, duplicates: 0, saved: [] }
+    }
+    let db = match (try open_db(db_path)) {
+        .Ok(d) => d,
+        .Err(_) => return OtlpIngestResult { ok: false, error: "could not open trace database", spans_received: parsed.spans.len().to_i64(), spans_ingested: 0, duplicates: 0, saved: [] },
+    }
+    let redaction_on: bool = match (try redaction_enabled(mut db)) {
+        .Ok(v) => v,
+        .Err(_) => true,
+    }
+    let result = OtlpIngestResult {
+        ok: true,
+        error: "",
+        spans_received: parsed.spans.len().to_i64(),
+        spans_ingested: 0,
+        duplicates: 0,
+        saved: [],
+    }
+    for span in parsed.spans {
+        let ext: str = span.span_id.clone()
+        if ext.len() > 0 {
+            let dup: Option<i64> = match (try find_trace_by_external(mut db, "otlp", ext)) {
+                .Ok(v) => v,
+                .Err(_) => .None,
+            }
+            if dup is .Some(_) {
+                result.duplicates += 1
+                continue
+            }
+        }
+        let cost: CostEstimate = calculate_cost(span.model, span.input_tokens, span.output_tokens, span.cached_tokens)
+        let trace: Trace = span_to_trace(span, redaction_on, cost)
+        if trace.created_at_ms <= 0 {
+            trace.created_at_ms = now_ms()
+        }
+        match (try insert_trace(mut db, trace)) {
+            .Ok(id) => {
+                let saved = Trace { id, ..trace }
+                result.saved.push(saved)
+                result.spans_ingested += 1
+            }
+            .Err(_) => (),
+        }
+    }
+    close_db(move db)
+    result
+}

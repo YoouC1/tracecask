@@ -222,6 +222,14 @@ footer.foot { color:var(--faint); font-size:11.5px; margin-top:22px; text-align:
 .snippet-line { color:var(--muted); font-size:11px; font-family:var(--mono); margin-top:3px; max-width:520px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .field textarea { background:var(--panel); border:1px solid var(--border); border-radius:9px; padding:8px 10px; outline:none; font-family:var(--mono); font-size:11.5px; min-height:64px; resize:vertical; }
 .compare-btn { margin-left:6px; }
+.wf-bar:hover rect { filter:brightness(1.15); }
+.gantt-svg { width:100%; min-width:760px; height:auto; display:block; }
+.gantt-wrap { overflow:auto; }
+.gantt-label { font-family:var(--mono); font-variant-numeric:tabular-nums; }
+.gantt-tick { font-family:var(--mono); }
+.wf-legend { display:flex; gap:12px; flex-wrap:wrap; color:var(--muted); font-size:11.5px; margin-top:10px; }
+.wf-legend span { display:inline-flex; align-items:center; gap:6px; }
+.wf-swatch { width:10px; height:10px; border-radius:3px; display:inline-block; }
 @media (max-width: 1050px) {
   .kpis { grid-template-columns:1fr 1fr; }
   .grid2 { grid-template-columns:1fr; }
@@ -277,6 +285,7 @@ footer.foot { color:var(--faint); font-size:11.5px; margin-top:22px; text-align:
 
   <div class="tabs" role="tablist">
     <button class="tab active" data-tab="traces">Live Traces</button>
+    <button class="tab" data-tab="waterfall">Waterfall</button>
     <button class="tab" data-tab="diff">Diff</button>
     <button class="tab" data-tab="cost">Cost &amp; Guardrails</button>
     <button class="tab" data-tab="connect">Quick Connect</button>
@@ -304,6 +313,21 @@ footer.foot { color:var(--faint); font-size:11.5px; margin-top:22px; text-align:
         <strong>No traces yet</strong>
         Point Claude Code, Cursor, Codex, or any OpenAI / Anthropic SDK at this proxy, or send a local demo trace from Quick Connect.
       </div>
+    </div>
+  </section>
+
+  <section class="section" id="section-waterfall">
+    <div class="card panel" style="margin-bottom:14px">
+      <h2>Multi-Step Agent Waterfall</h2>
+      <p class="hint">Parent/child span timeline grouped by OTLP trace id or parent_trace_id lineage — click any span to open it in the Trace Inspector with Replay and Diff.</p>
+      <div class="toolbar">
+        <select id="wf-select"><option value="">Select a multi-span trace…</option></select>
+        <button class="btn" id="wf-refresh">Refresh</button>
+        <span class="pill" id="wf-meta">No waterfall selected</span>
+      </div>
+    </div>
+    <div class="card panel" id="wf-detail">
+      <div class="empty"><strong>No waterfall selected</strong>Send a multi-span OTLP trace to POST /v1/traces or create replay lineage to inspect the span tree.</div>
     </div>
   </section>
 
@@ -402,6 +426,16 @@ footer.foot { color:var(--faint); font-size:11.5px; margin-top:22px; text-align:
         <p>Start TraceCask with <span class="mono">--openai-upstream http://127.0.0.1:11434</span>; Ollama models cost $0.</p>
         <pre id="snippet-ollama"></pre>
       </div>
+      <div class="snippet">
+        <h3>OTLP / HTTP Traces <button class="btn sm copy-btn" data-snippet="otlp">Copy</button></h3>
+        <p>Point OpenTelemetry, LangChain, CrewAI, PydanticAI, or OpenAI Agents SDK exporters at the local OTLP receiver.</p>
+        <pre id="snippet-otlp"></pre>
+      </div>
+      <div class="snippet">
+        <h3>MCP Server <button class="btn sm copy-btn" data-snippet="mcp">Copy</button></h3>
+        <p>Let Claude Code, Cursor, or Codex query spend, traces, slow calls, and budgets over stdio MCP.</p>
+        <pre id="snippet-mcp"></pre>
+      </div>
     </div>
   </section>
 
@@ -423,7 +457,7 @@ footer.foot { color:var(--faint); font-size:11.5px; margin-top:22px; text-align:
 
 <script>
 (function () {
-  var state = { traces: [], stats: null, budget: null, selected: null, q: '', provider: '', model: '', tab: 'traces', snippets: [], scores: [], fields: [], compareLeft: null, lastReplay: null };
+  var state = { traces: [], stats: null, budget: null, selected: null, q: '', provider: '', model: '', tab: 'traces', snippets: [], scores: [], fields: [], compareLeft: null, lastReplay: null, waterfalls: [], waterfall: null, waterfallKey: '' };
   function $(id) { return document.getElementById(id); }
   function esc(s) {
     return String(s === null || s === undefined ? '' : s).replace(/[&<>"']/g, function (c) {
@@ -626,6 +660,111 @@ footer.foot { color:var(--faint); font-size:11.5px; margin-top:22px; text-align:
     body.innerHTML = html;
   }
 
+  function loadWaterfalls(preferKey) {
+    return fetchJson('/api/waterfalls').then(function (d) {
+      state.waterfalls = d.waterfalls || [];
+      var sel = $('wf-select');
+      if (!sel) return;
+      var cur = preferKey || sel.value || state.waterfallKey || '';
+      var opts = '<option value="">Select a multi-span trace…</option>';
+      state.waterfalls.forEach(function (w) {
+        var label = (w.root_span || w.trace_key) + ' · ' + w.span_count + ' spans · ' + fmtUsd(w.total_cost_usd) + ' · ' + fmtMs(w.total_duration_ms) + (w.error ? ' · error' : '');
+        opts += '<option value="' + esc(w.trace_key) + '">' + esc(label) + '</option>';
+      });
+      sel.innerHTML = opts;
+      if (state.waterfalls.length === 0) {
+        state.waterfall = null;
+        state.waterfallKey = '';
+        $('wf-detail').innerHTML = '<div class="empty"><strong>No multi-span traces yet</strong>Send a multi-span OTLP trace to POST /v1/traces to see its waterfall.</div>';
+        $('wf-meta').textContent = 'No waterfalls';
+        return;
+      }
+      var match = null;
+      state.waterfalls.forEach(function (w) {
+        if (!match && (w.trace_key === cur || (preferKey && (w.otel_trace_id === preferKey || w.trace_key === 'otel:' + preferKey)))) match = w;
+      });
+      if (!match) match = state.waterfalls[0];
+      sel.value = match.trace_key;
+      return loadWaterfallDetail(match.trace_key);
+    }).catch(function () {});
+  }
+  function loadWaterfallDetail(key) {
+    if (!key) return Promise.resolve();
+    state.waterfallKey = key;
+    return fetchJson('/api/waterfalls/' + encodeURIComponent(key)).then(function (d) {
+      state.waterfall = d;
+      state.waterfallKey = d.trace_key || key;
+      renderWaterfall(d);
+    }).catch(function (e) { toast('Waterfall failed: ' + (e.message || e)); });
+  }
+  function renderWaterfall(d) {
+    if (!d) return;
+    var spans = d.spans || [];
+    $('wf-meta').textContent = (d.root_span || d.trace_key) + ' · ' + spans.length + ' spans · ' + fmtUsd(d.total_cost_usd) + ' · ' + fmtMs(d.total_duration_ms) + (d.error ? ' · error' : '');
+    if (spans.length === 0) {
+      $('wf-detail').innerHTML = '<div class="empty"><strong>Empty waterfall</strong>No spans were found for this trace.</div>';
+      return;
+    }
+    var rowH = 38, topPad = 34, labelW = 330, trackW = 610, totalW = labelW + trackW + 170;
+    var total = Math.max(1, Number(d.total_duration_ms || 0));
+    var h = topPad + spans.length * rowH + 12;
+    var palette = ['#6ea8fe', '#70e0b4', '#f6c96b', '#c9a7ff', '#ff9f7b', '#7dd3fc'];
+    var svg = '<svg class="gantt-svg" viewBox="0 0 ' + totalW + ' ' + h + '" role="img" aria-label="Span waterfall">';
+    var tk = 0;
+    for (tk = 0; tk <= 4; tk++) {
+      var tx = labelW + (trackW * tk / 4);
+      svg += '<line x1="' + tx + '" y1="22" x2="' + tx + '" y2="' + (h - 4) + '" stroke="rgb(43,54,70)" stroke-width="1" stroke-dasharray="2 4"/>';
+      svg += '<text x="' + tx + '" y="14" class="gantt-tick" text-anchor="' + (tk === 0 ? 'start' : (tk === 4 ? 'end' : 'middle')) + '" fill="rgb(135,148,167)" font-size="10">' + esc(fmtMs(total * tk / 4)) + '</text>';
+    }
+    spans.forEach(function (sp, i) {
+      var y = topPad + i * rowH;
+      var depth = Number(sp.depth || 0);
+      var indent = depth * 14;
+      var color = sp.is_error ? '#ff7b7b' : palette[depth % palette.length];
+      var barX = labelW + (Number(sp.start_offset_ms || 0) / total) * trackW;
+      var barW = Math.max(3, (Number(sp.duration_ms || 0) / total) * trackW);
+      if (barX + barW > labelW + trackW) barW = Math.max(3, labelW + trackW - barX);
+      var label = sp.name || sp.model || ('span ' + sp.id);
+      if (label.length > 27) label = label.slice(0, 26) + '…';
+      var kindLine = (sp.kind || 'span') + (sp.model ? ' · ' + sp.model : '');
+      if (kindLine.length > 34) kindLine = kindLine.slice(0, 33) + '…';
+      svg += '<g class="wf-bar" data-trace-id="' + esc(sp.id) + '" style="cursor:pointer">';
+      svg += '<rect x="6" y="' + (y + 2) + '" width="' + (labelW - 14) + '" height="' + (rowH - 6) + '" rx="7" fill="transparent"/>';
+      svg += '<text x="' + (12 + indent) + '" y="' + (y + 16) + '" class="gantt-label" fill="rgb(230,237,245)" font-size="11.5" font-family="ui-monospace, monospace">' + (depth > 0 ? '↳ ' : '') + esc(label) + '</text>';
+      svg += '<text x="' + (12 + indent) + '" y="' + (y + 29) + '" class="gantt-tick" fill="rgb(135,148,167)" font-size="10" font-family="ui-monospace, monospace">' + esc(kindLine) + '</text>';
+      svg += '<rect class="gantt-track" x="' + labelW + '" y="' + (y + 8) + '" width="' + trackW + '" height="18" rx="5" fill="rgb(17,22,30)"/>';
+      svg += '<rect x="' + barX.toFixed(1) + '" y="' + (y + 8) + '" width="' + barW.toFixed(1) + '" height="18" rx="5" fill="' + color + '" opacity="0.9"/>';
+      if (Number(sp.ttft_ms || 0) > 0) {
+        var tX = labelW + ((Number(sp.start_offset_ms || 0) + Math.min(Number(sp.ttft_ms), Number(sp.duration_ms || 0))) / total) * trackW;
+        svg += '<line x1="' + tX.toFixed(1) + '" y1="' + (y + 5) + '" x2="' + tX.toFixed(1) + '" y2="' + (y + 29) + '" stroke="rgb(255,255,255)" stroke-width="2"/>';
+      }
+      svg += '<text x="' + (labelW + trackW + 10) + '" y="' + (y + 21) + '" class="gantt-tick" fill="rgb(135,148,167)" font-size="10" font-family="ui-monospace, monospace">' + esc(fmtMs(sp.duration_ms) + ' · ' + fmtUsd(sp.cost_usd)) + '</text>';
+      svg += '</g>';
+    });
+    svg += '</svg>';
+    var tokens = 0;
+    spans.forEach(function (sp) { tokens += Number(sp.input_tokens || 0) + Number(sp.output_tokens || 0); });
+    var html = '<h2 style="margin:0 0 2px; font-size:14px">' + esc(d.root_span || d.trace_key) + ' <span class="badge ' + (d.error ? 'err' : 'ok') + '">' + esc(d.error ? 'error' : 'ok') + '</span></h2>';
+    html += '<p class="hint mono">' + esc(d.trace_key) + ' · ' + spans.length + ' spans · ' + esc(fmtUsd(d.total_cost_usd)) + ' · ' + esc(fmtMs(d.total_duration_ms)) + ' · ' + fmtInt(tokens) + ' tokens</p>';
+    html += '<div class="gantt-wrap">' + svg + '</div>';
+    html += '<div class="wf-legend"><span><span class="wf-swatch" style="background:#6ea8fe"></span>root</span><span><span class="wf-swatch" style="background:#70e0b4"></span>child</span><span><span class="wf-swatch" style="background:#f6c96b"></span>grandchild</span><span>TTFT marker = white line</span><span>Click a span to open Trace Inspector</span></div>';
+    $('wf-detail').innerHTML = html;
+  }
+  function openWaterfallForTrace(t) {
+    if (!t) return;
+    switchTab('waterfall');
+    var key = t.otel_trace_id ? t.otel_trace_id : String(t.id);
+    fetchJson('/api/waterfalls/' + encodeURIComponent(key)).then(function (d) {
+      state.waterfall = d;
+      state.waterfallKey = d.trace_key || key;
+      return loadWaterfalls(state.waterfallKey).then(function () {
+        if (state.waterfall) renderWaterfall(state.waterfall);
+        var sel = $('wf-select');
+        if (sel) sel.value = state.waterfallKey;
+      });
+    }).catch(function () { loadWaterfalls(key); });
+  }
+
   function renderCost() {
     var s = state.stats || {};
     var models = s.models || [];
@@ -795,6 +934,8 @@ footer.foot { color:var(--faint); font-size:11.5px; margin-top:22px; text-align:
       if (orb) orb.addEventListener('click', openReplayPanel);
       var rrun = $('replay-run');
       if (rrun) rrun.addEventListener('click', runReplay);
+      var wfb = $('open-wf');
+      if (wfb) wfb.addEventListener('click', function () { openWaterfallForTrace(t); });
       $('drawer').classList.add('open');
       $('drawer').setAttribute('aria-hidden', 'false');
     }).catch(function (e) { toast('Failed to open trace: ' + e.message); });
@@ -814,7 +955,7 @@ footer.foot { color:var(--faint); font-size:11.5px; margin-top:22px; text-align:
     var reqObj = parseJsonSafe(t.request_body);
     var respObj = parseJsonSafe(t.response_body);
     var html = '';
-    html += '<div class="subhead">Timing</div>';
+    html += '<div class="subhead" style="display:flex; align-items:center; justify-content:space-between">Timing <button class="btn sm" id="open-wf">Open Waterfall</button></div>';
     html += '<div class="timing"><div class="ttft" style="width:' + ttftPct.toFixed(1) + '%"></div><div class="gen" style="width:' + (100 - ttftPct).toFixed(1) + '%"></div></div>';
     html += '<div class="timing-labels"><span>TTFT ' + esc(fmtMs(t.ttft_ms)) + '</span><span>Total ' + esc(fmtMs(t.latency_ms)) + '</span></div>';
     html += '<div class="inspect-grid">' +
@@ -1016,12 +1157,22 @@ footer.foot { color:var(--faint); font-size:11.5px; margin-top:22px; text-align:
   function switchTab(tab) {
     state.tab = tab;
     document.querySelectorAll('.tab').forEach(function (b) { b.classList.toggle('active', b.getAttribute('data-tab') === tab); });
-    ['traces', 'diff', 'cost', 'connect'].forEach(function (name) {
+    ['traces', 'waterfall', 'diff', 'cost', 'connect'].forEach(function (name) {
       $('section-' + name).classList.toggle('active', name === tab);
     });
   }
   document.querySelectorAll('.tab').forEach(function (b) {
     b.addEventListener('click', function () { switchTab(b.getAttribute('data-tab')); });
+  });
+  $('wf-select').addEventListener('change', function () {
+    if ($('wf-select').value) loadWaterfallDetail($('wf-select').value);
+  });
+  $('wf-refresh').addEventListener('click', function () {
+    loadWaterfalls(state.waterfallKey).then(function () { toast('Waterfalls refreshed'); });
+  });
+  $('wf-detail').addEventListener('click', function (e) {
+    var g = e.target.closest ? e.target.closest('[data-trace-id]') : null;
+    if (g) openTrace(Number(g.getAttribute('data-trace-id')));
   });
 
   var searchTimer = null;
@@ -1138,6 +1289,17 @@ footer.foot { color:var(--faint); font-size:11.5px; margin-top:22px; text-align:
       'curl ' + origin + '/v1/chat/completions \\\n' +
       '  -H "Content-Type: application/json" \\\n' +
       '  -d \'{"model":"ollama/llama3.3","messages":[{"role":"user","content":"hi"}]}\'';
+    $('snippet-otlp').textContent =
+      'export OTEL_EXPORTER_OTLP_TRACES_ENDPOINT="' + origin + '/v1/traces"\n' +
+      '# alias: ' + origin + '/otlp/v1/traces\n' +
+      '# OTLP/HTTP JSON is accepted at POST ' + origin + '/v1/traces\n' +
+      'curl -X POST ' + origin + '/v1/traces \\\n' +
+      '  -H "Content-Type: application/json" \\\n' +
+      '  -d @otlp-trace.json';
+    $('snippet-mcp').textContent =
+      'claude mcp add tracecask -- tracecask mcp\n' +
+      '# custom database:\n' +
+      'claude mcp add tracecask -- tracecask mcp --db ~/.tracecask/traces.db';
   }
 
   document.querySelectorAll('.copy-btn').forEach(function (btn) {
@@ -1199,7 +1361,7 @@ footer.foot { color:var(--faint); font-size:11.5px; margin-top:22px; text-align:
     var es = new EventSource('/api/events');
     es.onopen = function () { setLive(true); };
     es.onerror = function () { setLive(false); };
-    es.addEventListener('trace', function () { loadStats(); loadBudget(); loadTraces(); });
+    es.addEventListener('trace', function () { loadStats(); loadBudget(); loadTraces(); if (state.tab === 'waterfall') loadWaterfalls(state.waterfallKey); });
   }
 
   renderConnect();

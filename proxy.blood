@@ -425,6 +425,10 @@ pub const ROUTE_PROXY_MESSAGES: u32 = 14u32
 pub const ROUTE_TRACE_DELETE: u32 = 15u32
 pub const ROUTE_DIFF: u32 = 16u32
 pub const ROUTE_REPLAY: u32 = 17u32
+pub const ROUTE_OTLP: u32 = 18u32
+pub const ROUTE_WATERFALLS: u32 = 19u32
+pub const ROUTE_WATERFALL_DETAIL: u32 = 20u32
+pub const ROUTE_OTLP_ALIAS: u32 = 21u32
 
 pub fn budget_exceeded_json() -> str {
     r#"{"error":{"type":"tracecask_budget_exceeded","message":"Daily USD budget exceeded","guardrail":"daily_usd_budget"}}"#
@@ -618,6 +622,11 @@ pub fn finalize_flight_state(db_path: str, st: FlightState) needs { std.sys.Fs, 
         }
         .None => (),
     }
+}
+
+pub fn publish_trace_event(t: Trace) needs { http.SseHub } {
+    let json_text: str = std.json.encode(t)
+    let _ = http.SseHub.publish("traces", http.SseFrame { event: "trace", id: "", data: json_text })
 }
 
 pub fn publish_saved(db_path: str, t: Trace) -> Option<Trace> needs { std.sys.Fs, std.sys.Clock, http.SseHub } {
@@ -1080,6 +1089,52 @@ priv fn api_budget_post(db_path: str, body: str) -> http.Response needs { std.sy
     json_resp(200u16, std.json.encode(updated))
 }
 
+priv fn api_otlp(db_path: str, body: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub } {
+    let result: OtlpIngestResult = ingest_otlp(db_path, body)
+    if !result.ok {
+        return json_resp(400u16, error_body_json("bad_request", result.error))
+    }
+    for i in 0..result.saved.len() {
+        publish_trace_event(result.saved[i].clone())
+    }
+    json_resp(200u16, r#"{"partialSuccess":{}}"#)
+}
+
+priv fn api_waterfalls(db_path: str) -> http.Response needs { std.sys.Fs } {
+    let db = match (try open_db(db_path)) {
+        .Ok(d) => d,
+        .Err(_) => return json_resp(500u16, error_body_json("storage_error", "Could not open trace database")),
+    }
+    let rows = match (try list_traces(mut db, QueryFilter { limit: 5000u64, offset: 0u64, q: "", provider: "", model: "", source: "" })) {
+        .Ok(v) => v,
+        .Err(_) => {
+            close_db(move db)
+            return json_resp(500u16, error_body_json("storage_error", "Could not list traces"))
+        }
+    }
+    close_db(move db)
+    json_resp(200u16, waterfall_list_json(rows))
+}
+
+priv fn api_waterfall_detail(db_path: str, key: str) -> http.Response needs { std.sys.Fs } {
+    let db = match (try open_db(db_path)) {
+        .Ok(d) => d,
+        .Err(_) => return json_resp(500u16, error_body_json("storage_error", "Could not open trace database")),
+    }
+    let rows = match (try list_traces(mut db, QueryFilter { limit: 5000u64, offset: 0u64, q: "", provider: "", model: "", source: "" })) {
+        .Ok(v) => v,
+        .Err(_) => {
+            close_db(move db)
+            return json_resp(500u16, error_body_json("storage_error", "Could not list traces"))
+        }
+    }
+    close_db(move db)
+    match waterfall_detail_json(rows, key) {
+        .Some(js) => json_resp(200u16, js),
+        .None => json_resp(404u16, error_body_json("not_found", "Waterfall not found")),
+    }
+}
+
 priv fn build_upstream_request(method: http.Method, url: str, pairs: Vec<HeaderPair>, body: [u8]) -> http.ClientRequest fails { http.InvalidHeader } {
     let up0 = http.ClientRequest.new(method, url)
     let up1 = up0
@@ -1124,6 +1179,10 @@ pub layer TraceCaskService(cfg: ServerConfig): http.Exchange needs { std.sys.Fs,
         b.add(http.Method.Post, "/v1/responses", ROUTE_PROXY_RESPONSES)?
         b.add(http.Method.Get, "/v1/models", ROUTE_PROXY_MODELS)?
         b.add(http.Method.Post, "/v1/messages", ROUTE_PROXY_MESSAGES)?
+        b.add(http.Method.Post, "/v1/traces", ROUTE_OTLP)?
+        b.add(http.Method.Post, "/otlp/v1/traces", ROUTE_OTLP_ALIAS)?
+        b.add(http.Method.Get, "/api/waterfalls", ROUTE_WATERFALLS)?
+        b.add(http.Method.Get, "/api/waterfalls/{key}", ROUTE_WATERFALL_DETAIL)?
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -1197,6 +1256,22 @@ pub layer TraceCaskService(cfg: ServerConfig): http.Exchange needs { std.sys.Fs,
                 }
             }
             ROUTE_EVENTS => http.Outcome.Sse { head: http.ResponseHead.sse() },
+            ROUTE_OTLP | ROUTE_OTLP_ALIAS => {
+                let body_text: str = std.text.from_utf8_lossy(req.body_bytes())
+                http.Outcome.Reply(api_otlp(cfg.db_path, body_text))
+            }
+            ROUTE_WATERFALLS => http.Outcome.Reply(api_waterfalls(cfg.db_path)),
+            ROUTE_WATERFALL_DETAIL => {
+                let key: str = url_decode(req.param(0) ?? "")
+                let query: str = std.text.from_utf8_lossy(req.query())
+                let fallback: str = query_param(query, "key")
+                let effective: str = if key.len() > 0 { key } else { fallback }
+                if effective.len() == 0 {
+                    http.Outcome.Reply(json_resp(400u16, error_body_json("bad_request", "Missing waterfall key")))
+                } else {
+                    http.Outcome.Reply(api_waterfall_detail(cfg.db_path, effective))
+                }
+            },
             ROUTE_PROXY_CHAT | ROUTE_PROXY_RESPONSES | ROUTE_PROXY_MODELS | ROUTE_PROXY_MESSAGES => {
                 let path: str = match meta.route_id {
                     ROUTE_PROXY_CHAT => "/v1/chat/completions",

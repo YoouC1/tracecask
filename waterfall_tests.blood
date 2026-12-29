@@ -1,0 +1,153 @@
+namespace tracecask
+
+priv fn wf_span(id: i64, oid: str, sid: str, psid: str, name: str, start_ms: i64, end_ms: i64, model: str, cost_micro: i64) -> Trace {
+    Trace {
+        id: id,
+        created_at_ms: start_ms,
+        provider: "openai",
+        model: model.clone(),
+        endpoint: "/v1/traces",
+        method: "POST",
+        status_code: 200,
+        latency_ms: end_ms - start_ms,
+        cost_micro_usd: cost_micro,
+        cost_usd: micro_to_usd(cost_micro),
+        source: "otlp",
+        otel_trace_id: oid.clone(),
+        span_id: sid.clone(),
+        parent_span_id: psid.clone(),
+        span_name: name.clone(),
+        start_ms,
+        end_ms,
+    }
+}
+
+test "waterfall: multi-span OTLP grouping, depths, offsets and exact costs" {
+    let oid = "4bf92f3577b34da6a3ce929d0e0e4736"
+    let spans: Vec<Trace> = [
+        wf_span(1, oid, "root", "", "agent.run", 1000, 2200, "gpt-4o", 7250),
+        wf_span(2, oid, "llm", "root", "llm.chat", 1100, 1500, "claude-sonnet-4-5", 10500),
+        wf_span(3, oid, "tool", "llm", "tool.search", 1500, 1800, "gpt-4o-mini", 45),
+        wf_span(4, oid, "tool2", "root", "tool.fetch", 1600, 2000, "gpt-4o-mini", 285),
+    ]
+    let list = build_waterfall_list(spans)
+    assert list.len() == 1
+    let wf = list[0]
+    assert wf.trace_key == "otel:4bf92f3577b34da6a3ce929d0e0e4736"
+    assert wf.otel_trace_id == oid
+    assert wf.span_count == 4
+    assert wf.root_span == "agent.run"
+    assert wf.total_cost_micro_usd == 18080
+    assert wf.total_cost_usd == "0.018080"
+    assert wf.total_duration_ms == 1200
+    assert wf.start_ms == 1000
+    assert wf.end_ms == 2200
+    assert !wf.error
+    let detail = build_waterfall_detail(spans, oid)
+    match detail {
+        .Some(d) => {
+            assert d.span_count == 4
+            assert d.total_cost_usd == "0.018080"
+            assert d.total_duration_ms == 1200
+            assert d.spans.len() == 4
+            assert d.spans[0].name == "agent.run"
+            assert d.spans[0].depth == 0
+            assert d.spans[0].start_offset_ms == 0
+            assert d.spans[0].duration_ms == 1200
+            assert d.spans[0].parent_index == -1
+            assert d.spans[0].child_count == 2
+            assert d.spans[1].name == "llm.chat"
+            assert d.spans[1].depth == 1
+            assert d.spans[1].start_offset_ms == 100
+            assert d.spans[1].duration_ms == 400
+            assert d.spans[1].parent_index == 0
+            assert d.spans[2].name == "tool.search"
+            assert d.spans[2].depth == 2
+            assert d.spans[2].start_offset_ms == 500
+            assert d.spans[2].parent_index == 1
+            assert d.spans[3].name == "tool.fetch"
+            assert d.spans[3].depth == 1
+            assert d.spans[3].start_offset_ms == 600
+            assert d.spans[3].parent_index == 0
+        }
+        .None => assert false,
+    }
+    let by_key = build_waterfall_detail(spans, "otel:4bf92f3577b34da6a3ce929d0e0e4736")
+    assert by_key is .Some(_)
+    let by_id = build_waterfall_detail(spans, "2")
+    assert by_id is .Some(_)
+    let missing = build_waterfall_detail(spans, "otel:does-not-exist")
+    assert missing is .None
+}
+
+test "waterfall: parent_trace_id lineage groups replay chains" {
+    let parent = Trace {
+        id: 10,
+        created_at_ms: 5000,
+        provider: "openai",
+        model: "gpt-4o",
+        endpoint: "/v1/chat/completions",
+        method: "POST",
+        status_code: 200,
+        latency_ms: 300,
+        cost_micro_usd: 7250,
+        cost_usd: "0.007250",
+        source: "proxy",
+    }
+    let child = Trace {
+        id: 11,
+        created_at_ms: 5100,
+        provider: "openai",
+        model: "gpt-4o-mini",
+        endpoint: "/v1/chat/completions",
+        method: "POST",
+        status_code: 200,
+        latency_ms: 200,
+        cost_micro_usd: 435,
+        cost_usd: "0.000435",
+        parent_trace_id: 10,
+        source: "replay",
+    }
+    let rows: Vec<Trace> = [parent, child]
+    let list = build_waterfall_list(rows)
+    assert list.len() == 1
+    assert list[0].trace_key == "trace:10"
+    assert list[0].span_count == 2
+    assert list[0].total_cost_micro_usd == 7685
+    assert list[0].total_cost_usd == "0.007685"
+    assert list[0].root_trace_id == 10
+    match build_waterfall_detail(rows, "trace:10") {
+        .Some(d) => {
+            assert d.spans.len() == 2
+            assert d.spans[0].id == 10
+            assert d.spans[0].depth == 0
+            assert d.spans[1].id == 11
+            assert d.spans[1].depth == 1
+            assert d.spans[1].parent_index == 0
+        }
+        .None => assert false,
+    }
+}
+
+test "waterfall: error badge and single-span exclusion from list" {
+    let oid = "abcdef0123456789abcdef0123456789"
+    let root = wf_span(1, oid, "r", "", "root", 0, 100, "gpt-4o", 0)
+    let child = Trace {
+        id: 2,
+        otel_trace_id: oid,
+        span_id: "c",
+        parent_span_id: "r",
+        span_name: "failed.tool",
+        start_ms: 50,
+        end_ms: 80,
+        status_code: 500,
+        error_message: "boom",
+        latency_ms: 30,
+    }
+    let lonely = wf_span(3, "11111111111111111111111111111111", "solo", "", "solo", 0, 10, "gpt-4o", 0)
+    let rows: Vec<Trace> = [root, child, lonely]
+    let list = build_waterfall_list(rows)
+    assert list.len() == 1
+    assert list[0].error
+    assert list[0].span_count == 2
+}

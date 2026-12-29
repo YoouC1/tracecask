@@ -1,0 +1,82 @@
+namespace tracecask
+
+priv fn mcp_test_otlp() -> str {
+    r#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","spanId":"root000000000001","parentSpanId":"","name":"agent.root","kind":1,"startTimeUnixNano":"1700000000000000000","endTimeUnixNano":"1700000000500000000","attributes":[{"key":"gen_ai.system","value":{"stringValue":"openai"}},{"key":"gen_ai.request.model","value":{"stringValue":"gpt-4o"}},{"key":"gen_ai.usage.input_tokens","value":{"intValue":"1000"}},{"key":"gen_ai.usage.output_tokens","value":{"intValue":"500"}},{"key":"gen_ai.prompt","value":{"stringValue":"find alpha prompt sk-mcp-secret-1234567890"}}]},{"traceId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","spanId":"child00000000002","parentSpanId":"root000000000001","name":"llm.child","kind":3,"startTimeUnixNano":"1700000000200000000","endTimeUnixNano":"1700000000400000000","attributes":[{"key":"gen_ai.request.model","value":{"stringValue":"gpt-4o-mini"}},{"key":"gen_ai.usage.input_tokens","value":{"intValue":"500"}},{"key":"gen_ai.usage.output_tokens","value":{"intValue":"100"}},{"key":"gen_ai.completion","value":{"stringValue":"alpha answer"}}]}]}]}]}"#
+}
+
+test "mcp: initialize, notifications, tools/list and zero stdout noise contract" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tracecask-mcp")?
+        let base = tmp.keep()
+        let db_path = std.path.join(base, "traces.db")
+        let init_req = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#
+        let init = handle_mcp_message(db_path, init_req)
+        assert init.contains("\"jsonrpc\":\"2.0\"")
+        assert init.contains("\"id\":1")
+        assert init.contains("\"protocolVersion\":\"2024-11-05\"")
+        assert init.contains("\"serverInfo\"")
+        assert init.contains("\"name\":\"tracecask\"")
+        assert init.contains("\"tools\"")
+        let note = handle_mcp_message(db_path, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+        assert note == ""
+        let listed = handle_mcp_message(db_path, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
+        assert listed.contains("get_spend_summary")
+        assert listed.contains("search_traces")
+        assert listed.contains("inspect_trace")
+        assert listed.contains("get_slowest_calls")
+        assert listed.contains("set_budget_cap")
+        assert listed.contains("inputSchema")
+        let unknown = handle_mcp_message(db_path, r#"{"jsonrpc":"2.0","id":3,"method":"nope"}"#)
+        assert unknown.contains("-32601")
+        let bad = handle_mcp_message(db_path, "{broken")
+        assert bad.contains("-32700")
+    }
+}
+
+test "mcp: all five tools return redacted JSON and set_budget_cap updates the guardrail" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tracecask-mcp-tools")?
+        let base = tmp.keep()
+        let db_path = std.path.join(base, "traces.db")
+        let ing = ingest_otlp(db_path, mcp_test_otlp())
+        assert ing.ok
+        assert ing.spans_ingested == 2
+        let summary = handle_mcp_message(db_path, r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"get_spend_summary","arguments":{}}}"#)
+        assert summary.contains("total_requests")
+        assert summary.contains("0.007635")
+        assert summary.contains("total_cost_usd")
+        assert summary.contains("budget")
+        assert !summary.contains("sk-mcp-secret-1234567890")
+        let search = handle_mcp_message(db_path, r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"search_traces","arguments":{"query":"alpha","limit":5}}}"#)
+        assert search.contains("hits")
+        assert search.contains("snippet")
+        assert search.contains("[REDACTED]")
+        assert !search.contains("sk-mcp-secret-1234567890")
+        let inspect_id = handle_mcp_message(db_path, r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"inspect_trace","arguments":{"id":1}}}"#)
+        assert inspect_id.contains("otel_trace_id")
+        assert inspect_id.contains("[REDACTED]")
+        assert !inspect_id.contains("sk-mcp-secret-1234567890")
+        let inspect_wf = handle_mcp_message(db_path, r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"inspect_trace","arguments":{"otel_trace_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}"#)
+        assert inspect_wf.contains("spans")
+        assert inspect_wf.contains("depth")
+        assert !inspect_wf.contains("sk-mcp-secret-1234567890")
+        let slow = handle_mcp_message(db_path, r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"get_slowest_calls","arguments":{"limit":2,"metric":"latency"}}}"#)
+        assert slow.contains("calls")
+        assert slow.contains("latency_ms")
+        let budget_on = handle_mcp_message(db_path, r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"set_budget_cap","arguments":{"daily_budget_usd":12.5}}}"#)
+        assert budget_on.contains("enabled")
+        assert budget_on.contains("12.500000")
+        assert budget_on.contains("daily_budget_usd")
+        let db = open_db(db_path)?
+        defer close_db(move db)
+        let state = get_budget(mut db)?
+        assert state.enabled
+        assert state.daily_budget_micro_usd == 12_500_000
+        let budget_off = handle_mcp_message(db_path, r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"set_budget_cap","arguments":{"daily_budget_usd":0}}}"#)
+        assert budget_off.contains("false")
+        let state2 = get_budget(mut db)?
+        assert !state2.enabled
+        let unknown_tool = handle_mcp_message(db_path, r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"bogus","arguments":{}}}"#)
+        assert unknown_tool.contains("\"isError\":true")
+    }
+}

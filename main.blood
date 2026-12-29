@@ -16,6 +16,7 @@ pub fn usage_text() -> str {
     s.push("  tracecask stats [--db PATH] [--json] Print spend and token totals\n")
     s.push("  tracecask import claude-code|codex [--path DIR] [--db PATH] [--dry-run] [--json]\n")
     s.push("                                       Import local agent JSONL sessions\n")
+    s.push("  tracecask mcp [--db PATH]            Run the built-in MCP server over stdio\n")
     s.push("  tracecask version                    Print the version\n")
     s.push("  tracecask --help                     Show this help\n\n")
     s.push("UP OPTIONS:\n")
@@ -184,6 +185,7 @@ priv fn run_up(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys
     out("  ─────────────────────────────────────────────\n")
     out("  Web Studio   ${base_url}\n")
     out("  Proxy API    ${base_url}/v1\n")
+    out("  OTLP Ingest  ${base_url}/v1/traces\n")
     out("  SQLite       ${db_path}\n")
     out("  OpenAI    -> ${openai_up}\n")
     out("  Anthropic -> ${anthropic_up}\n")
@@ -310,6 +312,26 @@ priv fn cli_main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys
     }
     if cmd == "up" {
         return run_up(args)
+    }
+    if cmd == "mcp" {
+        let db_path: str = default_db_path()
+        let i: u64 = 1u64
+        while i < args.len() {
+            let (key, inline_val) = split_flag(args[i])
+            if key == "--db" {
+                if inline_val.len() > 0 {
+                    db_path = inline_val
+                } else if i + 1u64 < args.len() {
+                    db_path = args[i + 1u64].clone()
+                    i += 1u64
+                }
+            } else if key == "--help" || key == "-h" {
+                out(usage_text())
+                return 0u8
+            }
+            i += 1u64
+        }
+        return run_mcp_stdio(db_path)
     }
     err_out("tracecask: unknown command '${cmd}'")
     out(usage_text())
