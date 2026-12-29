@@ -1,0 +1,74 @@
+namespace tracecask
+
+pub const REDACTED: str = "[REDACTED]"
+
+pub fn is_sensitive_header(name: str) -> bool {
+    name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("x-api-key")
+        || name.eq_ignore_ascii_case("api-key")
+        || name.eq_ignore_ascii_case("cookie")
+        || name.eq_ignore_ascii_case("proxy-authorization")
+        || name.eq_ignore_ascii_case("set-cookie")
+}
+
+priv fn is_token_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 95u8
+        || b == 45u8
+}
+
+priv fn prefix_min_at(s: str, i: u64) -> u64 {
+    let rest: str = s[i..s.len()]
+    if rest.starts_with("sk-") { return 10u64 }
+    if rest.starts_with("xai-") { return 10u64 }
+    if rest.starts_with("ghp_") { return 12u64 }
+    if rest.starts_with("gho_") { return 12u64 }
+    if rest.starts_with("ghs_") { return 12u64 }
+    if rest.starts_with("AKIA") { return 16u64 }
+    0u64
+}
+
+/// Replaces common API key patterns (`sk-`, `sk-ant-`, `xai-`, `ghp_`, `AKIA`)
+/// with `[REDACTED]`, preserving the rest of the text.
+pub fn redact_secrets(text: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let n: u64 = text.len()
+    let i: u64 = 0
+    while i < n {
+        let boundary: bool = i == 0 || !is_token_byte(text.byte(i - 1))
+        if boundary {
+            let min_len: u64 = prefix_min_at(text, i)
+            if min_len > 0 {
+                let j: u64 = i
+                while j < n && is_token_byte(text.byte(j)) {
+                    j += 1
+                }
+                if j - i >= min_len {
+                    out.push_str(REDACTED)
+                    i = j
+                    continue
+                }
+            }
+        }
+        out.push_byte(text.byte(i))
+        i += 1
+    }
+    out.to_str() ?? text.clone()
+}
+
+/// Redacts a single header value when its name is sensitive; otherwise strips
+/// any embedded API key pattern from the value.
+pub fn redact_header_value(name: str, value: str) -> str {
+    if is_sensitive_header(name) {
+        return REDACTED.clone()
+    }
+    redact_secrets(value)
+}
+
+/// Applies payload redaction (key patterns) to request/response bodies and
+/// error messages when redaction is enabled.
+pub fn redact_payload(enabled: bool, text: str) -> str {
+    if enabled { redact_secrets(text) } else { text.clone() }
+}

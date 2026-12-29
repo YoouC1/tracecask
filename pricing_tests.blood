@@ -1,0 +1,65 @@
+namespace tracecask
+
+test "pricing: gpt-4o exact cost" {
+    let c = calculate_cost("gpt-4o", 1000u64, 500u64, 0u64)
+    assert c.cost_usd == "0.007500"
+    assert c.micro_usd == 7500
+    assert c.pricing_found
+}
+
+test "pricing: cached tokens are billed at the cached rate" {
+    let c = calculate_cost("gpt-4o", 1000u64, 0u64, 400u64)
+    assert c.cost_usd == "0.002000"
+    assert c.micro_usd == 2000
+}
+
+test "pricing: gpt-4o-mini 1M input and 500k output" {
+    let c = calculate_cost("gpt-4o-mini", 1_000_000u64, 500_000u64, 0u64)
+    assert c.cost_usd == "0.450000"
+    assert c.micro_usd == 450000
+}
+
+test "pricing: claude-sonnet-4-5" {
+    let c = calculate_cost("claude-sonnet-4-5", 1000u64, 1000u64, 0u64)
+    assert c.cost_usd == "0.018000"
+    assert c.micro_usd == 18000
+}
+
+test "pricing: dated model suffix matches by longest prefix" {
+    let a = calculate_cost("gpt-4o-2024-08-06", 1000u64, 500u64, 0u64)
+    assert a.cost_usd == "0.007500"
+    let b = calculate_cost("gpt-4o-mini-2024-07-18", 1_000_000u64, 500_000u64, 0u64)
+    assert b.cost_usd == "0.450000"
+}
+
+test "pricing: provider prefix is ignored" {
+    let c = calculate_cost("openai/gpt-4o-mini", 1_000_000u64, 0u64, 0u64)
+    assert c.cost_usd == "0.150000"
+}
+
+test "pricing: ollama and unknown models cost zero" {
+    let a = calculate_cost("ollama/llama3.3", 1_000_000u64, 1_000_000u64, 0u64)
+    assert a.cost_usd == "0.000000"
+    assert a.micro_usd == 0
+    let b = calculate_cost("totally-unknown-model", 5000u64, 5000u64, 0u64)
+    assert b.cost_usd == "0.000000"
+    assert b.micro_usd == 0
+    assert !b.pricing_found
+}
+
+test "pricing: correct model in the table" {
+    let price = resolve_price("gemini-2.5-flash")
+    if price is .Some(p) {
+        assert p.input == "0.30"
+        assert p.output == "2.50"
+    }
+    let none = resolve_price("no-such-model")
+    assert none is .None
+}
+
+test "pricing: micro usd round trip" {
+    assert micro_to_usd(4215) == "0.004215"
+    assert micro_to_usd(0) == "0.000000"
+    assert usd_to_micro("0.004215") == 4215
+    assert usd_to_micro("10") == 10_000_000
+}

@@ -1,0 +1,32 @@
+namespace tracecask
+
+test "redact: sensitive header names" {
+    assert is_sensitive_header("Authorization")
+    assert is_sensitive_header("authorization")
+    assert is_sensitive_header("x-api-key")
+    assert is_sensitive_header("API-KEY")
+    assert is_sensitive_header("Cookie")
+    assert is_sensitive_header("Proxy-Authorization")
+    assert !is_sensitive_header("Content-Type")
+}
+
+test "redact: sensitive header values become [REDACTED]" {
+    assert redact_header_value("Authorization", "Bearer sk-secret-1234567890") == "[REDACTED]"
+    assert redact_header_value("x-api-key", "sk-ant-api03-abc123456789") == "[REDACTED]"
+    assert redact_header_value("Content-Type", "application/json") == "application/json"
+}
+
+test "redact: secret patterns inside payloads" {
+    assert redact_secrets("Bearer sk-secret-1234567890 end") == "Bearer [REDACTED] end"
+    assert redact_secrets("key=sk-ant-api03-abcdef123456;") == "key=[REDACTED];"
+    assert redact_secrets("xai-XYZ1234567890") == "[REDACTED]"
+    assert redact_secrets("ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345") == "[REDACTED]"
+    assert redact_secrets("AKIAIOSFODNN7EXAMPLE") == "[REDACTED]"
+}
+
+test "redact: non-secrets are preserved" {
+    assert redact_secrets("hello world, task-based tools are fine") == "hello world, task-based tools are fine"
+    assert redact_secrets("") == ""
+    assert redact_payload(false, "sk-secret-1234567890") == "sk-secret-1234567890"
+    assert redact_payload(true, "sk-secret-1234567890") == "[REDACTED]"
+}

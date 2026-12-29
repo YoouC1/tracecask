@@ -1,0 +1,402 @@
+namespace tracecask
+
+pub const TRACE_COLUMNS: str = "id, created_at_ms, provider, model, endpoint, method, status_code, is_stream, ttft_ms, latency_ms, input_tokens, output_tokens, cached_tokens, cost_micro_usd, cost_usd, session_id, request_headers_json, request_body, response_headers_json, response_body, error_message"
+
+@derive(std.Json)
+pub struct Trace {
+    pub id: i64 = 0,
+    pub created_at_ms: i64 = 0,
+    pub provider: str = "",
+    pub model: str = "",
+    pub endpoint: str = "",
+    pub method: str = "",
+    pub status_code: i64 = 0,
+    pub is_stream: bool = false,
+    pub ttft_ms: i64 = 0,
+    pub latency_ms: i64 = 0,
+    pub input_tokens: i64 = 0,
+    pub output_tokens: i64 = 0,
+    pub cached_tokens: i64 = 0,
+    pub cost_micro_usd: i64 = 0,
+    pub cost_usd: str = "0.000000",
+    pub session_id: str = "",
+    pub request_headers_json: str = "{}",
+    pub request_body: str = "",
+    pub response_headers_json: str = "{}",
+    pub response_body: str = "",
+    pub error_message: str = "",
+}
+
+pub struct QueryFilter {
+    pub limit: u64 = 50,
+    pub offset: u64 = 0,
+    pub q: str = "",
+    pub provider: str = "",
+    pub model: str = "",
+}
+
+@derive(std.Json)
+pub struct ModelStat {
+    pub model: str = "",
+    pub provider: str = "",
+    pub requests: i64 = 0,
+    pub input_tokens: i64 = 0,
+    pub output_tokens: i64 = 0,
+    pub cached_tokens: i64 = 0,
+    pub cost_micro_usd: i64 = 0,
+    pub cost_usd: str = "0.000000",
+}
+
+@derive(std.Json)
+pub struct ProviderStat {
+    pub provider: str = "",
+    pub requests: i64 = 0,
+    pub input_tokens: i64 = 0,
+    pub output_tokens: i64 = 0,
+    pub cached_tokens: i64 = 0,
+    pub cost_micro_usd: i64 = 0,
+    pub cost_usd: str = "0.000000",
+}
+
+@derive(std.Json)
+pub struct Stats {
+    pub total_requests: i64 = 0,
+    pub total_input_tokens: i64 = 0,
+    pub total_output_tokens: i64 = 0,
+    pub total_cached_tokens: i64 = 0,
+    pub total_tokens: i64 = 0,
+    pub total_cost_micro_usd: i64 = 0,
+    pub total_cost_usd: str = "0.000000",
+    pub today_cost_micro_usd: i64 = 0,
+    pub today_cost_usd: str = "0.000000",
+    pub avg_latency_ms: f64 = 0.0,
+    pub avg_ttft_ms: f64 = 0.0,
+    pub models: Vec<ModelStat> = [],
+    pub providers: Vec<ProviderStat> = [],
+}
+
+@derive(std.Json)
+pub struct BudgetState {
+    pub enabled: bool = false,
+    pub daily_budget_micro_usd: i64 = 10_000_000,
+    pub daily_budget_usd: str = "10.000000",
+    pub today_spend_micro_usd: i64 = 0,
+    pub today_spend_usd: str = "0.000000",
+    pub remaining_micro_usd: i64 = 0,
+    pub remaining_usd: str = "0.000000",
+    pub exceeded: bool = false,
+}
+
+priv const SCHEMA_SQL: str = "CREATE TABLE IF NOT EXISTS traces (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at_ms INTEGER NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, endpoint TEXT NOT NULL, method TEXT NOT NULL, status_code INTEGER NOT NULL, is_stream INTEGER NOT NULL, ttft_ms INTEGER NOT NULL, latency_ms INTEGER NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, cached_tokens INTEGER NOT NULL, cost_micro_usd INTEGER NOT NULL, cost_usd TEXT NOT NULL, session_id TEXT NOT NULL, request_headers_json TEXT NOT NULL, request_body TEXT NOT NULL, response_headers_json TEXT NOT NULL, response_body TEXT NOT NULL, error_message TEXT NOT NULL); CREATE INDEX IF NOT EXISTS idx_traces_created ON traces(created_at_ms DESC); CREATE INDEX IF NOT EXISTS idx_traces_provider ON traces(provider); CREATE INDEX IF NOT EXISTS idx_traces_model ON traces(model); CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+
+pub fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000i64
+}
+
+/// Epoch-millisecond start of the current local calendar day.
+pub fn today_start_ms() -> i64 needs { std.sys.Clock } {
+    let now_ns: i64 = std.time.wall_ns()
+    let now_s: i64 = std.i64.div_floor(now_ns, 1_000_000_000i64)
+    let offset_s: i64 = match (try std.sys.Clock.zone_offset(std.sys.Clock.wall())) {
+        .Ok(v) => v,
+        .Err(_) => 0i64,
+    }
+    let local_s: i64 = now_s + offset_s
+    let day_start_local: i64 = std.i64.div_floor(local_s, 86_400i64) * 86_400i64
+    (day_start_local - offset_s) * 1000i64
+}
+
+pub fn ensure_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec(SCHEMA_SQL)?
+    let defaults: Vec<(str, str)> = [
+        ("daily_budget_micro_usd", "10000000"),
+        ("budget_enabled", "0"),
+        ("redaction_enabled", "1"),
+    ]
+    for pair in defaults {
+        let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(pair.0), bsqlite.OwnedVal.text(pair.1)]
+        let _ = db.exec_params("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", params.view_of())?
+    }
+}
+
+/// Opens (and on first write creates) the SQLite store. `:memory:` keeps the
+/// database in process memory for unit tests; files use WAL mode.
+priv fn init_file_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("PRAGMA journal_mode = WAL;")?
+    let _ = db.exec("PRAGMA synchronous = NORMAL;")?
+    ensure_schema(mut db)?
+}
+
+pub fn open_db(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    if path == ":memory:" {
+        let mem = bsqlite.Database.open_memory_rw()?
+        match (try ensure_schema(mut mem)) {
+            .Ok(_) => mem,
+            .Err(e) => { close_db(move mem); fail e },
+        }
+    } else {
+        let db = bsqlite.Database.open_rw(path)?
+        match (try init_file_schema(mut db)) {
+            .Ok(_) => db,
+            .Err(e) => { close_db(move db); fail e },
+        }
+    }
+}
+
+pub fn close_db(move db: bsqlite.Database) needs { std.sys.Fs } {
+    bsqlite.Database.close(move db)
+}
+
+priv fn cell_i64(rs: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    match rs.cell(row, col) {
+        .Some(v) => v.as_i64() ?? 0,
+        .None => 0,
+    }
+}
+
+priv fn cell_f64(rs: bsqlite.RowSet, row: u64, col: u64) -> f64 {
+    match rs.cell(row, col) {
+        .Some(v) => match v.as_f64() {
+            .Some(f) => f,
+            .None => match v.as_i64() {
+                .Some(n) => n.to_f64(),
+                .None => 0.0,
+            },
+        },
+        .None => 0.0,
+    }
+}
+
+priv fn cell_str(rs: bsqlite.RowSet, row: u64, col: u64) -> str {
+    match rs.cell(row, col) {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn row_to_trace(rs: bsqlite.RowSet, i: u64) -> Trace {
+    Trace {
+        id: cell_i64(rs, i, 0),
+        created_at_ms: cell_i64(rs, i, 1),
+        provider: cell_str(rs, i, 2),
+        model: cell_str(rs, i, 3),
+        endpoint: cell_str(rs, i, 4),
+        method: cell_str(rs, i, 5),
+        status_code: cell_i64(rs, i, 6),
+        is_stream: cell_i64(rs, i, 7) != 0,
+        ttft_ms: cell_i64(rs, i, 8),
+        latency_ms: cell_i64(rs, i, 9),
+        input_tokens: cell_i64(rs, i, 10),
+        output_tokens: cell_i64(rs, i, 11),
+        cached_tokens: cell_i64(rs, i, 12),
+        cost_micro_usd: cell_i64(rs, i, 13),
+        cost_usd: cell_str(rs, i, 14),
+        session_id: cell_str(rs, i, 15),
+        request_headers_json: cell_str(rs, i, 16),
+        request_body: cell_str(rs, i, 17),
+        response_headers_json: cell_str(rs, i, 18),
+        response_body: cell_str(rs, i, 19),
+        error_message: cell_str(rs, i, 20),
+    }
+}
+
+pub fn insert_trace(mut db: bsqlite.Database, trace: Trace) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let created: i64 = if trace.created_at_ms > 0 { trace.created_at_ms } else { now_ms() }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(created),
+        bsqlite.OwnedVal.text(trace.provider),
+        bsqlite.OwnedVal.text(trace.model),
+        bsqlite.OwnedVal.text(trace.endpoint),
+        bsqlite.OwnedVal.text(trace.method),
+        bsqlite.OwnedVal.Int(trace.status_code),
+        bsqlite.OwnedVal.Int(if trace.is_stream { 1 } else { 0 }),
+        bsqlite.OwnedVal.Int(trace.ttft_ms),
+        bsqlite.OwnedVal.Int(trace.latency_ms),
+        bsqlite.OwnedVal.Int(trace.input_tokens),
+        bsqlite.OwnedVal.Int(trace.output_tokens),
+        bsqlite.OwnedVal.Int(trace.cached_tokens),
+        bsqlite.OwnedVal.Int(trace.cost_micro_usd),
+        bsqlite.OwnedVal.text(trace.cost_usd),
+        bsqlite.OwnedVal.text(trace.session_id),
+        bsqlite.OwnedVal.text(trace.request_headers_json),
+        bsqlite.OwnedVal.text(trace.request_body),
+        bsqlite.OwnedVal.text(trace.response_headers_json),
+        bsqlite.OwnedVal.text(trace.response_body),
+        bsqlite.OwnedVal.text(trace.error_message),
+    ]
+    let sql: str = "INSERT INTO traces (created_at_ms, provider, model, endpoint, method, status_code, is_stream, ttft_ms, latency_ms, input_tokens, output_tokens, cached_tokens, cost_micro_usd, cost_usd, session_id, request_headers_json, request_body, response_headers_json, response_body, error_message) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    let _ = db.exec_params(sql, params.view_of())?
+    db.last_insert_rowid()
+}
+
+pub fn get_trace(mut db: bsqlite.Database, id: i64) -> Option<Trace> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(id)]
+    let sql: str = "SELECT ${TRACE_COLUMNS} FROM traces WHERE id = ?"
+    let rows = db.query_params(sql, params.view_of())?
+    if rows.len() == 0 {
+        return .None
+    }
+    .Some(row_to_trace(rows, 0))
+}
+
+pub fn list_traces(mut db: bsqlite.Database, filter: QueryFilter) -> Vec<Trace> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql: str = std.text.with_capacity(512u64)
+    sql.push("SELECT ${TRACE_COLUMNS} FROM traces")
+    let params: Vec<bsqlite.OwnedVal> = []
+    let has_where: bool = false
+    if filter.provider.len() > 0 {
+        sql.push(" WHERE provider = ?")
+        has_where = true
+        params.push(bsqlite.OwnedVal.text(filter.provider))
+    }
+    if filter.model.len() > 0 {
+        if has_where { sql.push(" AND") } else { sql.push(" WHERE"); has_where = true }
+        sql.push(" model = ?")
+        params.push(bsqlite.OwnedVal.text(filter.model))
+    }
+    if filter.q.len() > 0 {
+        if has_where { sql.push(" AND") } else { sql.push(" WHERE") }
+        sql.push(" (model LIKE ? OR provider LIKE ? OR endpoint LIKE ? OR request_body LIKE ? OR response_body LIKE ? OR session_id LIKE ?)")
+        let pattern: str = "%${filter.q}%"
+        params.push(bsqlite.OwnedVal.text(pattern))
+        params.push(bsqlite.OwnedVal.text(pattern))
+        params.push(bsqlite.OwnedVal.text(pattern))
+        params.push(bsqlite.OwnedVal.text(pattern))
+        params.push(bsqlite.OwnedVal.text(pattern))
+        params.push(bsqlite.OwnedVal.text(pattern))
+    }
+    sql.push(" ORDER BY id DESC LIMIT ? OFFSET ?")
+    let lim: i64 = std.num.min<u64>(filter.limit, 1000u64).to_i64()
+    params.push(bsqlite.OwnedVal.Int(lim))
+    params.push(bsqlite.OwnedVal.Int(filter.offset.to_i64()))
+    let rows = db.query_params(sql, params.view_of())?
+    let out: Vec<Trace> = []
+    for i in 0..rows.len() {
+        out.push(row_to_trace(rows, i))
+    }
+    out
+}
+
+pub fn count_traces(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT COUNT(*) FROM traces")?
+    if rows.len() == 0 { return 0 }
+    cell_i64(rows, 0, 0)
+}
+
+pub fn delete_trace(mut db: bsqlite.Database, id: i64) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(id)]
+    let _ = db.exec_params("DELETE FROM traces WHERE id = ?", params.view_of())?
+    db.changes()
+}
+
+pub fn clear_traces(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("DELETE FROM traces")?
+    db.changes()
+}
+
+priv fn today_spend_micro(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let start: i64 = today_start_ms()
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(start)]
+    let rows = db.query_params("SELECT COALESCE(SUM(cost_micro_usd), 0) FROM traces WHERE created_at_ms >= ?", params.view_of())?
+    if rows.len() == 0 { return 0 }
+    cell_i64(rows, 0, 0)
+}
+
+pub fn get_stats(mut db: bsqlite.Database) -> Stats needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let out: Stats = Stats {}
+    let rows = db.query("SELECT COUNT(*), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), COALESCE(SUM(cached_tokens), 0), COALESCE(SUM(cost_micro_usd), 0), COALESCE(AVG(latency_ms), 0), COALESCE(AVG(ttft_ms), 0) FROM traces")?
+    if rows.len() > 0 {
+        out.total_requests = cell_i64(rows, 0, 0)
+        out.total_input_tokens = cell_i64(rows, 0, 1)
+        out.total_output_tokens = cell_i64(rows, 0, 2)
+        out.total_cached_tokens = cell_i64(rows, 0, 3)
+        out.total_cost_micro_usd = cell_i64(rows, 0, 4)
+        out.avg_latency_ms = cell_f64(rows, 0, 5)
+        out.avg_ttft_ms = cell_f64(rows, 0, 6)
+    }
+    out.total_tokens = out.total_input_tokens + out.total_output_tokens
+    out.total_cost_usd = micro_to_usd(out.total_cost_micro_usd)
+    out.today_cost_micro_usd = today_spend_micro(mut db)?
+    out.today_cost_usd = micro_to_usd(out.today_cost_micro_usd)
+    let model_rows = db.query("SELECT model, provider, COUNT(*), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), COALESCE(SUM(cached_tokens), 0), COALESCE(SUM(cost_micro_usd), 0) FROM traces GROUP BY model, provider ORDER BY SUM(cost_micro_usd) DESC, COUNT(*) DESC")?
+    for i in 0..model_rows.len() {
+        let micro: i64 = cell_i64(model_rows, i, 6)
+        out.models.push(ModelStat {
+            model: cell_str(model_rows, i, 0),
+            provider: cell_str(model_rows, i, 1),
+            requests: cell_i64(model_rows, i, 2),
+            input_tokens: cell_i64(model_rows, i, 3),
+            output_tokens: cell_i64(model_rows, i, 4),
+            cached_tokens: cell_i64(model_rows, i, 5),
+            cost_micro_usd: micro,
+            cost_usd: micro_to_usd(micro),
+        })
+    }
+    let provider_rows = db.query("SELECT provider, COUNT(*), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), COALESCE(SUM(cached_tokens), 0), COALESCE(SUM(cost_micro_usd), 0) FROM traces GROUP BY provider ORDER BY SUM(cost_micro_usd) DESC, COUNT(*) DESC")?
+    for i in 0..provider_rows.len() {
+        let micro: i64 = cell_i64(provider_rows, i, 5)
+        out.providers.push(ProviderStat {
+            provider: cell_str(provider_rows, i, 0),
+            requests: cell_i64(provider_rows, i, 1),
+            input_tokens: cell_i64(provider_rows, i, 2),
+            output_tokens: cell_i64(provider_rows, i, 3),
+            cached_tokens: cell_i64(provider_rows, i, 4),
+            cost_micro_usd: micro,
+            cost_usd: micro_to_usd(micro),
+        })
+    }
+    out
+}
+
+pub fn get_setting(mut db: bsqlite.Database, key: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(key)]
+    let rows = db.query_params("SELECT value FROM settings WHERE key = ?", params.view_of())?
+    if rows.len() == 0 {
+        return .None
+    }
+    match rows.cell(0, 0) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+pub fn set_setting(mut db: bsqlite.Database, key: str, value: str) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.text(value)]
+    let _ = db.exec_params("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", params.view_of())?
+}
+
+pub fn get_budget(mut db: bsqlite.Database) -> BudgetState needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let enabled_str: str = (get_setting(mut db, "budget_enabled")?) ?? "0"
+    let enabled: bool = enabled_str == "1" || enabled_str == "true"
+    let budget_str: str = (get_setting(mut db, "daily_budget_micro_usd")?) ?? "10000000"
+    let budget: i64 = std.num.parse_i64(budget_str) ?? 10_000_000
+    let today: i64 = today_spend_micro(mut db)?
+    let remaining: i64 = if budget > today { budget - today } else { 0 }
+    BudgetState {
+        enabled,
+        daily_budget_micro_usd: budget,
+        daily_budget_usd: micro_to_usd(budget),
+        today_spend_micro_usd: today,
+        today_spend_usd: micro_to_usd(today),
+        remaining_micro_usd: remaining,
+        remaining_usd: micro_to_usd(remaining),
+        exceeded: enabled && today >= budget,
+    }
+}
+
+pub fn set_budget(mut db: bsqlite.Database, daily_budget_micro_usd: i64, enabled: bool) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    let budget_text: str = "${daily_budget_micro_usd}"
+    set_setting(mut db, "daily_budget_micro_usd", budget_text)?
+    set_setting(mut db, "budget_enabled", if enabled { "1" } else { "0" })?
+}
+
+/// The budget gate consulted before forwarding: returns the budget state and
+/// whether forwarding is allowed.
+pub fn budget_allows(mut db: bsqlite.Database) -> BudgetState needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    get_budget(mut db)?
+}
+
+pub fn redaction_enabled(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let v: str = (get_setting(mut db, "redaction_enabled")?) ?? "1"
+    v == "1" || v == "true"
+}

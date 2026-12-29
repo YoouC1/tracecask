@@ -1,0 +1,135 @@
+namespace tracecask
+
+/// A model price in USD per 1,000,000 tokens, kept as exact decimal text.
+pub struct ModelPrice {
+    pub input: str,
+    pub output: str,
+    pub cached: str,
+}
+
+/// Result of an exact cost calculation for one request.
+pub struct CostEstimate {
+    pub cost_usd: str,
+    pub micro_usd: i64,
+    pub pricing_found: bool,
+    pub matched_pattern: str,
+}
+
+priv struct PriceRow {
+    prefix: str,
+    input: str,
+    output: str,
+    cached: str,
+}
+
+priv fn zero_price() -> ModelPrice {
+    ModelPrice { input: "0", output: "0", cached: "0" }
+}
+
+priv fn pricing_table() -> Vec<PriceRow> {
+    [
+        PriceRow { prefix: "gpt-4o-mini", input: "0.15", output: "0.60", cached: "0.075" },
+        PriceRow { prefix: "gpt-4o", input: "2.50", output: "10.00", cached: "1.25" },
+        PriceRow { prefix: "o3-mini", input: "1.10", output: "4.40", cached: "0.55" },
+        PriceRow { prefix: "o3", input: "2.00", output: "8.00", cached: "0.50" },
+        PriceRow { prefix: "o4-mini", input: "1.10", output: "4.40", cached: "0.275" },
+        PriceRow { prefix: "gpt-5-mini", input: "0.25", output: "2.00", cached: "0.025" },
+        PriceRow { prefix: "gpt-5", input: "1.25", output: "10.00", cached: "0.125" },
+        PriceRow { prefix: "claude-sonnet-4-5", input: "3.00", output: "15.00", cached: "0.30" },
+        PriceRow { prefix: "claude-opus-4-1", input: "15.00", output: "75.00", cached: "1.50" },
+        PriceRow { prefix: "claude-3-7-sonnet", input: "3.00", output: "15.00", cached: "0.30" },
+        PriceRow { prefix: "claude-3-5-haiku", input: "0.80", output: "4.00", cached: "0.08" },
+        PriceRow { prefix: "grok-3-mini", input: "0.30", output: "0.50", cached: "0.075" },
+        PriceRow { prefix: "grok-3", input: "3.00", output: "15.00", cached: "0.75" },
+        PriceRow { prefix: "grok-4", input: "3.00", output: "15.00", cached: "0.75" },
+        PriceRow { prefix: "gemini-2.5-pro", input: "1.25", output: "10.00", cached: "0.31" },
+        PriceRow { prefix: "gemini-2.5-flash", input: "0.30", output: "2.50", cached: "0.075" },
+    ]
+}
+
+priv fn last_path_segment(s: str) -> str {
+    let n: u64 = s.len()
+    let cut: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if s.byte(i) == '/' {
+            cut = i + 1
+        }
+        i += 1
+    }
+    if cut > 0 && cut < n { s[cut..n].clone() } else { s.clone() }
+}
+
+/// Resolves a model name to its price via exact match or longest prefix match.
+/// Supports dated suffixes (`gpt-4o-2024-08-06` -> `gpt-4o`) and provider
+/// prefixes (`openai/gpt-4o`). Local/Ollama models cost zero.
+pub fn resolve_price(model: str) -> Option<ModelPrice> {
+    let lower: str = std.text.lower(model)
+    if lower.starts_with("ollama/") {
+        return .Some(zero_price())
+    }
+    let base: str = last_path_segment(lower)
+    let best_len: u64 = 0
+    let found: Option<ModelPrice> = .None
+    for row in pricing_table() {
+        if base.starts_with(row.prefix) && row.prefix.len() > best_len {
+            best_len = row.prefix.len()
+            found = .Some(ModelPrice {
+                input: row.input.clone(),
+                output: row.output.clone(),
+                cached: row.cached.clone(),
+            })
+        }
+    }
+    found
+}
+
+/// Computes the exact USD cost for a request. `cached_tokens` is treated as a
+/// subset of `input_tokens` billed at the cached-input rate. Returns the exact
+/// decimal string at 6 decimal places (micro-USD resolution) and the matching
+/// integer micro-USD amount for SQLite aggregation.
+pub fn calculate_cost(model: str, input_tokens: u64, output_tokens: u64, cached_tokens: u64) -> CostEstimate {
+    let resolved: Option<ModelPrice> = resolve_price(model)
+    let found: bool = resolved is .Some(_)
+    let price: ModelPrice = match resolved {
+        .Some(p) => p,
+        .None => zero_price(),
+    }
+    let cached: u64 = if cached_tokens > input_tokens { input_tokens } else { cached_tokens }
+    let full_input: u64 = input_tokens - cached
+    let zero: decimal.Decimal = decimal.Decimal.ZERO
+    let million: decimal.Decimal = decimal.Decimal.from_u64(1_000_000u64)
+    let p_in: decimal.Decimal = decimal.Decimal.parse(price.input) ?? zero
+    let p_cached: decimal.Decimal = decimal.Decimal.parse(price.cached) ?? zero
+    let p_out: decimal.Decimal = decimal.Decimal.parse(price.output) ?? zero
+    let t_in: decimal.Decimal = p_in.mul_rounded(decimal.Decimal.from_u64(full_input), 12u8, .HalfEven) ?? zero
+    let t_cached: decimal.Decimal = p_cached.mul_rounded(decimal.Decimal.from_u64(cached), 12u8, .HalfEven) ?? zero
+    let t_out: decimal.Decimal = p_out.mul_rounded(decimal.Decimal.from_u64(output_tokens), 12u8, .HalfEven) ?? zero
+    let sum: decimal.Decimal = t_in.checked_add(t_cached) ?? zero
+    let total: decimal.Decimal = sum.checked_add(t_out) ?? zero
+    let cost: decimal.Decimal = total.div_rounded(million, 6u8, .HalfEven) ?? zero
+    let micro_dec: decimal.Decimal = cost.mul_rounded(million, 0u8, .HalfEven) ?? zero
+    let micro: i64 = micro_dec.to_i64_trunc() ?? 0
+    CostEstimate {
+        cost_usd: cost.to_str(),
+        micro_usd: micro,
+        pricing_found: found,
+        matched_pattern: if found { model.clone() } else { "" },
+    }
+}
+
+/// Formats integer micro-USD as an exact 6-decimal USD string.
+pub fn micro_to_usd(micro: i64) -> str {
+    let zero: decimal.Decimal = decimal.Decimal.ZERO
+    let d: decimal.Decimal = decimal.Decimal.from_i64_scale(micro, 6u8) ?? zero
+    d.to_str()
+}
+
+/// Parses a USD decimal string into integer micro-USD (rounded half-even).
+pub fn usd_to_micro(usd: str) -> i64 {
+    let zero: decimal.Decimal = decimal.Decimal.ZERO
+    let million: decimal.Decimal = decimal.Decimal.from_u64(1_000_000u64)
+    let parsed: decimal.Decimal = decimal.Decimal.parse(usd) ?? zero
+    let scaled: decimal.Decimal = parsed.mul_rounded(million, 0u8, .HalfEven) ?? zero
+    scaled.to_i64_trunc() ?? 0
+}

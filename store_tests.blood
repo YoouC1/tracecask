@@ -1,0 +1,106 @@
+namespace tracecask
+
+priv fn mk_trace(provider: str, model: str, input: u64, output: u64, latency: i64, ttft: i64, req: str, resp: str) -> Trace {
+    let c = calculate_cost(model, input, output, 0u64)
+    Trace {
+        provider: provider.clone(),
+        model: model.clone(),
+        endpoint: "/v1/chat/completions",
+        method: "POST",
+        status_code: 200,
+        ttft_ms: ttft,
+        latency_ms: latency,
+        input_tokens: input.to_i64(),
+        output_tokens: output.to_i64(),
+        cost_micro_usd: c.micro_usd,
+        cost_usd: c.cost_usd,
+        request_body: req.clone(),
+        response_body: resp.clone(),
+    }
+}
+
+test "store: crud, filters, pagination, stats and budget" {
+    provide { std.sys.Host } {
+        let db = open_db(":memory:")?
+        defer close_db(move db)
+
+        let id1 = insert_trace(mut db, mk_trace("openai", "gpt-4o", 1000u64, 500u64, 300, 100, "hello alpha", "world one"))?
+        let id2 = insert_trace(mut db, mk_trace("anthropic", "claude-sonnet-4-5", 1000u64, 1000u64, 500, 50, "beta prompt", "second"))?
+        let id3 = insert_trace(mut db, mk_trace("openai", "gpt-4o-mini", 1000u64, 0u64, 100, 20, "gamma", "third"))?
+        assert id1 == 1
+        assert id2 == 2
+        assert id3 == 3
+        assert count_traces(mut db)? == 3
+
+        let by_id = get_trace(mut db, id2)?
+        if by_id is .Some(t) {
+            assert t.model == "claude-sonnet-4-5"
+            assert t.cost_usd == "0.018000"
+            assert t.cost_micro_usd == 18000
+        } else {
+            assert false
+        }
+
+        let page1 = list_traces(mut db, QueryFilter { limit: 2u64 })?
+        assert page1.len() == 2
+        assert page1[0].id == 3
+        assert page1[1].id == 2
+        let page2 = list_traces(mut db, QueryFilter { limit: 2u64, offset: 2u64 })?
+        assert page2.len() == 1
+        assert page2[0].id == 1
+
+        let openai_only = list_traces(mut db, QueryFilter { provider: "openai" })?
+        assert openai_only.len() == 2
+        let anthropic_only = list_traces(mut db, QueryFilter { provider: "anthropic" })?
+        assert anthropic_only.len() == 1
+        let mini_only = list_traces(mut db, QueryFilter { model: "gpt-4o-mini" })?
+        assert mini_only.len() == 1
+        assert mini_only[0].id == 3
+        let searched = list_traces(mut db, QueryFilter { q: "beta" })?
+        assert searched.len() == 1
+        assert searched[0].id == 2
+
+        let stats = get_stats(mut db)?
+        assert stats.total_requests == 3
+        assert stats.total_input_tokens == 3000
+        assert stats.total_output_tokens == 1500
+        assert stats.total_tokens == 4500
+        assert stats.total_cost_micro_usd == 25650
+        assert stats.total_cost_usd == "0.025650"
+        assert stats.today_cost_usd == "0.025650"
+        assert stats.models.len() == 3
+        assert stats.providers.len() == 2
+        let diff = stats.avg_latency_ms - 300.0
+        assert diff > -0.01 && diff < 0.01
+
+        let budget_default = get_budget(mut db)?
+        assert !budget_default.enabled
+        assert budget_default.today_spend_micro_usd == 25650
+        set_budget(mut db, 1_000_000i64, true)?
+        let budget_set = get_budget(mut db)?
+        assert budget_set.enabled
+        assert budget_set.daily_budget_micro_usd == 1_000_000
+        assert budget_set.daily_budget_usd == "1.000000"
+        assert !budget_set.exceeded
+        set_budget(mut db, 100i64, true)?
+        let budget_low = get_budget(mut db)?
+        assert budget_low.exceeded
+        let allowed = budget_allows(mut db)?
+        assert allowed.exceeded
+
+        assert redaction_enabled(mut db)?
+        set_setting(mut db, "redaction_enabled", "0")?
+        assert !redaction_enabled(mut db)?
+
+        let deleted = delete_trace(mut db, id1)?
+        assert deleted == 1
+        assert count_traces(mut db)? == 2
+        let cleared = clear_traces(mut db)?
+        assert cleared == 2
+        assert count_traces(mut db)? == 0
+        assert get_trace(mut db, id2)? is .None
+        let empty_stats = get_stats(mut db)?
+        assert empty_stats.total_requests == 0
+        assert empty_stats.total_cost_usd == "0.000000"
+    }
+}
