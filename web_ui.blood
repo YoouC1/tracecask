@@ -1,0 +1,941 @@
+namespace tracecask
+
+pub const VERSION: str = "0.1.0"
+
+@derive(std.Json)
+pub struct HealthPayload {
+    pub ok: bool,
+    pub status: str,
+    pub name: str,
+    pub version: str,
+}
+
+@derive(std.Json)
+pub struct TracesEnvelope {
+    pub traces: Vec<Trace>,
+    pub count: i64,
+    pub limit: i64,
+    pub offset: i64,
+}
+
+@derive(Copy, std.Json)
+pub struct DeletedPayload {
+    pub deleted: i64,
+    pub ok: bool,
+}
+
+pub fn error_body_json(kind: str, message: str) -> str {
+    let out = std.json.object()
+    let inner = std.json.object()
+    inner.push("type", std.json.Value.Str { value: kind.clone() })
+    inner.push("message", std.json.Value.Str { value: message.clone() })
+    out.push("error", inner.finish())
+    std.text.show(out.finish())
+}
+
+pub fn health_json() -> str {
+    std.json.encode(HealthPayload {
+        ok: true,
+        status: "ok",
+        name: "tracecask",
+        version: VERSION.clone(),
+    })
+}
+
+pub fn ui_html() -> str {
+    r#"<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TraceCask · Local LLM Trace Studio</title>
+<style>
+:root {
+  --bg:#07090b;
+  --bg-grad:radial-gradient(1200px 600px at 12% -10%, #14233a 0%, transparent 60%), radial-gradient(900px 500px at 100% 0%, #10221c 0%, transparent 55%);
+  --panel:#0d1117;
+  --panel-2:#11161e;
+  --panel-3:#151b24;
+  --border:#1e2632;
+  --border-strong:#2b3646;
+  --text:#e6edf5;
+  --muted:#8794a7;
+  --faint:#5b6676;
+  --accent:#6ea8fe;
+  --accent-2:#70e0b4;
+  --danger:#ff7b7b;
+  --warn:#f6c96b;
+  --shadow:0 18px 50px rgba(0,0,0,0.45);
+  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',monospace;
+  --sans:Inter,ui-sans-serif,system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;
+}
+:root[data-theme='light'] {
+  --bg:#f4f6f9;
+  --bg-grad:radial-gradient(1100px 520px at 10% -10%, #e4edfb 0%, transparent 60%), radial-gradient(900px 500px at 100% 0%, #e3f4ed 0%, transparent 55%);
+  --panel:#ffffff;
+  --panel-2:#f7f9fc;
+  --panel-3:#eef2f8;
+  --border:#dde4ee;
+  --border-strong:#c6d1e0;
+  --text:#131a24;
+  --muted:#5f6d80;
+  --faint:#8894a6;
+  --accent:#2563eb;
+  --accent-2:#0e9f72;
+  --danger:#d64545;
+  --warn:#b7791f;
+  --shadow:0 18px 44px rgba(21,34,56,0.12);
+}
+* { box-sizing:border-box; }
+html,body { margin:0; padding:0; }
+body {
+  min-height:100vh;
+  background:var(--bg-grad), var(--bg);
+  color:var(--text);
+  font-family:var(--sans);
+  font-size:14px;
+  line-height:1.45;
+  -webkit-font-smoothing:antialiased;
+}
+button, input, select { font-family:inherit; font-size:inherit; color:inherit; }
+.mono { font-family:var(--mono); font-variant-numeric:tabular-nums; }
+.shell { max-width:1440px; margin:0 auto; padding:22px 26px 60px; }
+header.top { display:flex; align-items:center; gap:18px; justify-content:space-between; padding-bottom:18px; }
+.brand { display:flex; align-items:center; gap:12px; }
+.mark { width:34px; height:34px; border-radius:10px; background:linear-gradient(135deg, var(--accent), var(--accent-2)); display:grid; place-items:center; color:#04121a; font-weight:800; font-size:17px; box-shadow:0 6px 20px rgba(110,168,254,0.35); }
+.brand h1 { font-size:17px; margin:0; letter-spacing:0.2px; font-weight:650; }
+.brand p { margin:0; color:var(--muted); font-size:12px; }
+.top-right { display:flex; align-items:center; gap:10px; flex-wrap:wrap; justify-content:flex-end; }
+.pill { display:inline-flex; align-items:center; gap:7px; padding:6px 11px; border-radius:999px; border:1px solid var(--border); background:var(--panel); font-size:12px; color:var(--muted); }
+.pill strong { color:var(--text); font-weight:600; }
+.dot { width:8px; height:8px; border-radius:50%; background:var(--accent-2); box-shadow:0 0 0 3px rgba(112,224,180,0.16); }
+.dot.off { background:var(--faint); box-shadow:none; }
+.btn { display:inline-flex; align-items:center; gap:6px; padding:7px 12px; border-radius:9px; border:1px solid var(--border-strong); background:var(--panel-2); color:var(--text); cursor:pointer; transition:background .15s, border-color .15s, transform .05s; font-size:12.5px; }
+.btn:hover { background:var(--panel-3); border-color:var(--accent); }
+.btn:active { transform:translateY(1px); }
+.btn.primary { background:linear-gradient(135deg, var(--accent), #4f8ef0); border-color:transparent; color:#04101f; font-weight:650; }
+.btn.primary:hover { filter:brightness(1.08); }
+.btn.ghost { background:transparent; }
+.btn.danger { color:var(--danger); border-color:var(--border); }
+.btn.danger:hover { border-color:var(--danger); background:rgba(255,123,123,0.08); }
+.btn.sm { padding:5px 9px; font-size:11.5px; border-radius:7px; }
+.kpis { display:grid; grid-template-columns:1.35fr 1fr 1fr 1.15fr; gap:14px; margin-bottom:18px; }
+.card { background:var(--panel); border:1px solid var(--border); border-radius:14px; box-shadow:var(--shadow); }
+.kpi { padding:15px 16px; position:relative; overflow:hidden; }
+.kpi .label { color:var(--muted); font-size:11px; text-transform:uppercase; letter-spacing:0.9px; margin-bottom:6px; }
+.kpi .value { font-family:var(--mono); font-size:26px; font-weight:600; letter-spacing:-0.5px; font-variant-numeric:tabular-nums; }
+.kpi .sub { color:var(--muted); font-size:11.5px; margin-top:4px; }
+.bar { height:6px; border-radius:999px; background:var(--panel-3); margin-top:10px; overflow:hidden; }
+.bar > span { display:block; height:100%; border-radius:999px; background:linear-gradient(90deg, var(--accent), var(--accent-2)); transition:width .3s ease; }
+.bar.over > span { background:linear-gradient(90deg, var(--warn), var(--danger)); }
+.tabs { display:flex; gap:6px; margin-bottom:14px; padding:4px; border:1px solid var(--border); border-radius:12px; background:var(--panel); width:max-content; max-width:100%; overflow:auto; }
+.tab { border:none; background:transparent; color:var(--muted); padding:8px 15px; border-radius:9px; cursor:pointer; font-size:13px; font-weight:550; white-space:nowrap; }
+.tab.active { background:var(--panel-3); color:var(--text); box-shadow:inset 0 0 0 1px var(--border-strong); }
+.section { display:none; }
+.section.active { display:block; }
+.toolbar { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-bottom:10px; }
+.toolbar input[type=search], .toolbar select, .field input { background:var(--panel); border:1px solid var(--border); border-radius:9px; padding:8px 11px; outline:none; min-width:140px; }
+.toolbar input[type=search] { min-width:250px; flex:1 1 250px; }
+.toolbar input:focus, .toolbar select:focus, .field input:focus { border-color:var(--accent); box-shadow:0 0 0 3px rgba(110,168,254,0.15); }
+.spacer { flex:1; }
+.table-wrap { overflow:auto; border-radius:14px; }
+table { width:100%; border-collapse:collapse; }
+thead th { position:sticky; top:0; background:var(--panel-2); color:var(--muted); text-align:left; font-size:11px; letter-spacing:0.6px; text-transform:uppercase; padding:10px 12px; border-bottom:1px solid var(--border); font-weight:600; z-index:1; }
+tbody td { padding:10px 12px; border-bottom:1px solid var(--border); vertical-align:middle; font-size:12.8px; }
+tbody tr { cursor:pointer; transition:background .1s; }
+tbody tr:hover { background:var(--panel-2); }
+tbody tr.selected { background:rgba(110,168,254,0.09); }
+.badge { display:inline-flex; align-items:center; gap:5px; padding:3px 8px; border-radius:999px; font-size:11px; font-weight:600; border:1px solid var(--border); background:var(--panel-2); }
+.badge.openai { color:#8fc0ff; border-color:rgba(110,168,254,0.35); background:rgba(110,168,254,0.1); }
+.badge.anthropic { color:#f0b9a0; border-color:rgba(240,150,110,0.35); background:rgba(240,150,110,0.1); }
+.badge.demo { color:var(--accent-2); border-color:rgba(112,224,180,0.35); background:rgba(112,224,180,0.1); }
+.badge.ok { color:var(--accent-2); border-color:rgba(112,224,180,0.35); background:rgba(112,224,180,0.08); }
+.badge.err { color:var(--danger); border-color:rgba(255,123,123,0.35); background:rgba(255,123,123,0.08); }
+.badge.warn { color:var(--warn); border-color:rgba(246,201,107,0.35); background:rgba(246,201,107,0.08); }
+.empty { padding:44px 20px; text-align:center; color:var(--muted); }
+.empty strong { display:block; color:var(--text); margin-bottom:4px; font-size:15px; }
+.grid2 { display:grid; grid-template-columns:1fr 1fr; gap:14px; }
+.panel { padding:16px; }
+.panel h2 { margin:0 0 4px; font-size:14px; font-weight:650; }
+.panel p.hint { color:var(--muted); font-size:12px; margin:0 0 14px; }
+.field { display:flex; flex-direction:column; gap:6px; margin-bottom:12px; }
+.field label { color:var(--muted); font-size:11.5px; text-transform:uppercase; letter-spacing:0.6px; }
+.switch { display:inline-flex; align-items:center; gap:8px; cursor:pointer; user-select:none; }
+.switch input { appearance:none; width:36px; height:20px; border-radius:999px; background:var(--panel-3); border:1px solid var(--border-strong); position:relative; cursor:pointer; transition:background .15s; }
+.switch input::after { content:''; position:absolute; top:2px; left:2px; width:14px; height:14px; border-radius:50%; background:var(--muted); transition:transform .15s, background .15s; }
+.switch input:checked { background:rgba(112,224,180,0.25); border-color:var(--accent-2); }
+.switch input:checked::after { transform:translateX(16px); background:var(--accent-2); }
+.breakdown th, .breakdown td { padding:8px 10px; }
+.breakdown tbody tr { cursor:default; }
+.chart { width:100%; height:auto; display:block; }
+.connect-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); gap:14px; }
+.snippet { position:relative; border:1px solid var(--border); border-radius:12px; background:var(--panel); padding:14px; }
+.snippet h3 { margin:0 0 3px; font-size:13px; font-weight:650; display:flex; align-items:center; justify-content:space-between; gap:8px; }
+.snippet p { margin:0 0 9px; color:var(--muted); font-size:11.5px; }
+.snippet pre { margin:0; padding:10px 11px; border-radius:9px; background:var(--panel-2); border:1px solid var(--border); overflow:auto; font-family:var(--mono); font-size:11.5px; line-height:1.5; white-space:pre; }
+.origin-box { display:flex; align-items:center; gap:10px; flex-wrap:wrap; padding:10px 12px; border:1px solid var(--border); border-radius:10px; background:var(--panel-2); font-size:12px; margin-bottom:14px; }
+.origin-box code { font-family:var(--mono); color:var(--accent); }
+.drawer { position:fixed; top:0; right:0; height:100vh; width:min(620px, 96vw); background:var(--panel); border-left:1px solid var(--border-strong); box-shadow:-24px 0 60px rgba(0,0,0,0.45); transform:translateX(103%); transition:transform .22s cubic-bezier(.2,.8,.2,1); z-index:40; display:flex; flex-direction:column; }
+.drawer.open { transform:translateX(0); }
+.drawer-head { display:flex; align-items:flex-start; gap:10px; justify-content:space-between; padding:16px 18px; border-bottom:1px solid var(--border); }
+.drawer-body { overflow:auto; padding:16px 18px 40px; }
+.drawer .meta-line { color:var(--muted); font-size:12px; margin-top:4px; word-break:break-all; }
+.timing { height:10px; border-radius:999px; background:var(--panel-3); overflow:hidden; display:flex; margin:8px 0 4px; }
+.timing .ttft { background:linear-gradient(90deg,#7cb7ff,#6ea8fe); }
+.timing .gen { background:linear-gradient(90deg,var(--accent-2),#4cd3a5); }
+.timing-labels { display:flex; justify-content:space-between; color:var(--muted); font-size:11px; font-family:var(--mono); }
+.msg { border:1px solid var(--border); border-radius:11px; padding:10px 12px; margin-bottom:9px; background:var(--panel-2); }
+.msg .role { display:inline-block; font-size:10.5px; letter-spacing:0.7px; text-transform:uppercase; font-weight:700; color:var(--muted); margin-bottom:5px; }
+.msg.system .role { color:var(--warn); }
+.msg.user .role { color:var(--accent); }
+.msg.assistant .role { color:var(--accent-2); }
+.msg.tool .role { color:#c9a7ff; }
+.msg pre { margin:0; white-space:pre-wrap; word-break:break-word; font-family:var(--mono); font-size:12px; line-height:1.5; }
+.msg .tool-call { margin-top:8px; padding:8px; border-radius:8px; background:var(--panel-3); font-family:var(--mono); font-size:11.5px; white-space:pre-wrap; }
+.inspect-grid { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; margin:12px 0 14px; }
+.stat-box { border:1px solid var(--border); border-radius:10px; background:var(--panel-2); padding:9px 10px; }
+.stat-box .k { color:var(--muted); font-size:10.5px; text-transform:uppercase; letter-spacing:0.5px; }
+.stat-box .v { font-family:var(--mono); font-size:14px; margin-top:2px; font-variant-numeric:tabular-nums; }
+.subhead { color:var(--muted); font-size:11px; text-transform:uppercase; letter-spacing:0.8px; margin:16px 0 8px; font-weight:650; }
+pre.raw { background:var(--panel-2); border:1px solid var(--border); border-radius:10px; padding:11px; overflow:auto; font-family:var(--mono); font-size:11.5px; line-height:1.5; max-height:360px; }
+.hidden { display:none !important; }
+.toast { position:fixed; bottom:22px; left:50%; transform:translateX(-50%) translateY(20px); background:var(--panel-3); border:1px solid var(--border-strong); color:var(--text); padding:9px 15px; border-radius:10px; box-shadow:var(--shadow); font-size:12.5px; opacity:0; pointer-events:none; transition:opacity .2s, transform .2s; z-index:60; }
+.toast.show { opacity:1; transform:translateX(-50%) translateY(0); }
+footer.foot { color:var(--faint); font-size:11.5px; margin-top:22px; text-align:center; }
+@media (max-width: 1050px) {
+  .kpis { grid-template-columns:1fr 1fr; }
+  .grid2 { grid-template-columns:1fr; }
+}
+@media (max-width: 640px) {
+  .shell { padding:14px 12px 40px; }
+  .kpis { grid-template-columns:1fr; }
+  .toolbar input[type=search] { min-width:0; width:100%; flex:1 1 100%; }
+  .inspect-grid { grid-template-columns:1fr 1fr; }
+}
+</style>
+</head>
+<body>
+<div class="shell">
+  <header class="top">
+    <div class="brand">
+      <div class="mark">◆</div>
+      <div>
+        <h1>TraceCask</h1>
+        <p>Local LLM &amp; agent telemetry · exact decimal cost · zero Docker</p>
+      </div>
+    </div>
+    <div class="top-right">
+      <span class="pill" id="live-pill"><span class="dot" id="live-dot"></span><span id="live-text">connecting</span></span>
+      <span class="pill" id="budget-pill">Budget <strong id="budget-head">—</strong></span>
+      <button class="btn ghost" id="theme-btn" title="Toggle light/dark">Light mode</button>
+    </div>
+  </header>
+
+  <div class="kpis">
+    <div class="card kpi">
+      <div class="label">Today's Spend</div>
+      <div class="value" id="kpi-today">$0.000000</div>
+      <div class="bar" id="budget-bar-wrap"><span id="budget-bar" style="width:0%"></span></div>
+      <div class="sub" id="kpi-budget-sub">Budget disabled</div>
+    </div>
+    <div class="card kpi">
+      <div class="label">Total Traces</div>
+      <div class="value" id="kpi-traces">0</div>
+      <div class="sub" id="kpi-traces-sub">captured requests</div>
+    </div>
+    <div class="card kpi">
+      <div class="label">Total Tokens</div>
+      <div class="value" id="kpi-tokens">0</div>
+      <div class="sub" id="kpi-tokens-sub">input + output</div>
+    </div>
+    <div class="card kpi">
+      <div class="label">Avg TTFT / Latency</div>
+      <div class="value" id="kpi-latency">0 ms</div>
+      <div class="sub" id="kpi-latency-sub">TTFT 0 ms</div>
+    </div>
+  </div>
+
+  <div class="tabs" role="tablist">
+    <button class="tab active" data-tab="traces">Live Traces</button>
+    <button class="tab" data-tab="cost">Cost &amp; Guardrails</button>
+    <button class="tab" data-tab="connect">Quick Connect</button>
+  </div>
+
+  <section class="section active" id="section-traces">
+    <div class="toolbar">
+      <input type="search" id="q" placeholder="Search prompts, responses, models…  (press /)" autocomplete="off">
+      <select id="provider-filter"><option value="">All providers</option></select>
+      <select id="model-filter"><option value="">All models</option></select>
+      <button class="btn" id="refresh-btn">Refresh</button>
+      <button class="btn danger" id="clear-btn">Clear traces</button>
+    </div>
+    <div class="card table-wrap">
+      <table id="traces-table">
+        <thead>
+          <tr>
+            <th>Time</th><th>Provider / Model</th><th>Status</th><th>TTFT</th><th>Latency</th>
+            <th>Tokens</th><th>Cost (USD)</th><th>Endpoint</th>
+          </tr>
+        </thead>
+        <tbody id="traces-body"></tbody>
+      </table>
+      <div class="empty hidden" id="traces-empty">
+        <strong>No traces yet</strong>
+        Point Claude Code, Cursor, Codex, or any OpenAI / Anthropic SDK at this proxy, or send a local demo trace from Quick Connect.
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="section-cost">
+    <div class="grid2">
+      <div class="card panel">
+        <h2>Daily Budget Guardrail</h2>
+        <p class="hint">When enabled, requests are blocked with HTTP 429 once today's exact spend reaches the cap.</p>
+        <div class="field">
+          <label for="budget-input">Daily budget (USD)</label>
+          <input type="text" id="budget-input" class="mono" placeholder="10.00" inputmode="decimal">
+        </div>
+        <label class="switch" style="margin-bottom:14px">
+          <input type="checkbox" id="budget-toggle">
+          <span>Enable hard spend kill-switch</span>
+        </label>
+        <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap">
+          <button class="btn primary" id="budget-save">Save guardrail</button>
+          <span class="pill">Today <strong id="budget-today" class="mono">$0.000000</strong></span>
+          <span class="pill">Remaining <strong id="budget-remaining" class="mono">$0.000000</strong></span>
+        </div>
+      </div>
+      <div class="card panel">
+        <h2>Spend by Model</h2>
+        <p class="hint">Exact decimal USD accumulated from every recorded trace.</p>
+        <svg class="chart" id="cost-chart" viewBox="0 0 560 220" role="img" aria-label="Cost by model"></svg>
+      </div>
+    </div>
+    <div class="card panel" style="margin-top:14px">
+      <h2>Model Breakdown</h2>
+      <p class="hint">Requests, token mix, and exact cost per model/provider.</p>
+      <div class="table-wrap">
+        <table class="breakdown">
+          <thead><tr><th>Model</th><th>Provider</th><th>Requests</th><th>Input</th><th>Output</th><th>Cached</th><th>Cost (USD)</th></tr></thead>
+          <tbody id="models-body"></tbody>
+        </table>
+        <div class="empty hidden" id="models-empty"><strong>No usage yet</strong>Record a trace to populate the cost breakdown.</div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="section-connect">
+    <div class="card panel" style="margin-bottom:14px">
+      <h2>Quick Connect</h2>
+      <p class="hint">Point any OpenAI- or Anthropic-compatible client at this local proxy. No SDK changes required.</p>
+      <div class="origin-box">
+        <span>Local proxy base:</span><code id="origin-code">—</code>
+        <span class="spacer"></span>
+        <button class="btn primary" id="demo-btn">Send Local Demo Trace</button>
+      </div>
+    </div>
+    <div class="connect-grid">
+      <div class="snippet">
+        <h3>Claude Code <button class="btn sm copy-btn" data-snippet="claude">Copy</button></h3>
+        <p>Route Claude Code through the Anthropic-compatible proxy.</p>
+        <pre id="snippet-claude"></pre>
+      </div>
+      <div class="snippet">
+        <h3>Cursor <button class="btn sm copy-btn" data-snippet="cursor">Copy</button></h3>
+        <p>Settings → Models → OpenAI API Key → Override Base URL.</p>
+        <pre id="snippet-cursor"></pre>
+      </div>
+      <div class="snippet">
+        <h3>Codex CLI <button class="btn sm copy-btn" data-snippet="codex">Copy</button></h3>
+        <p>Export an OpenAI-compatible base URL for Codex.</p>
+        <pre id="snippet-codex"></pre>
+      </div>
+      <div class="snippet">
+        <h3>OpenAI SDK <button class="btn sm copy-btn" data-snippet="openai">Copy</button></h3>
+        <p>Works with any OpenAI-compatible tool (xAI, Gemini, OpenRouter, Ollama).</p>
+        <pre id="snippet-openai"></pre>
+      </div>
+      <div class="snippet">
+        <h3>Anthropic SDK <button class="btn sm copy-btn" data-snippet="anthropic">Copy</button></h3>
+        <p>Claude Messages API with exact token and cache accounting.</p>
+        <pre id="snippet-anthropic"></pre>
+      </div>
+      <div class="snippet">
+        <h3>Ollama <button class="btn sm copy-btn" data-snippet="ollama">Copy</button></h3>
+        <p>Start TraceCask with <span class="mono">--openai-upstream http://127.0.0.1:11434</span>; Ollama models cost $0.</p>
+        <pre id="snippet-ollama"></pre>
+      </div>
+    </div>
+  </section>
+
+  <footer class="foot">TraceCask · local-first · SQLite + exact decimal ledger · zero external CDN</footer>
+</div>
+
+<aside class="drawer" id="drawer" aria-hidden="true">
+  <div class="drawer-head">
+    <div>
+      <div style="font-weight:650; font-size:15px" id="inspect-title">Trace Inspector</div>
+      <div class="meta-line" id="inspect-meta"></div>
+    </div>
+    <button class="btn sm" id="close-drawer">Close</button>
+  </div>
+  <div class="drawer-body" id="drawer-body"></div>
+</aside>
+
+<div class="toast" id="toast"></div>
+
+<script>
+(function () {
+  var state = { traces: [], stats: null, budget: null, selected: null, q: '', provider: '', model: '', tab: 'traces' };
+  function $(id) { return document.getElementById(id); }
+  function esc(s) {
+    return String(s === null || s === undefined ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+  function toast(msg) {
+    var el = $('toast');
+    el.textContent = msg;
+    el.classList.add('show');
+    clearTimeout(el._t);
+    el._t = setTimeout(function () { el.classList.remove('show'); }, 1900);
+  }
+  function fmtUsd(s) {
+    var v = String(s === null || s === undefined ? '0' : s);
+    if (v.indexOf('.') < 0) v += '.000000';
+    return '$' + v;
+  }
+  function fmtInt(n) {
+    var x = Number(n || 0);
+    return x.toLocaleString('en-US');
+  }
+  function fmtMs(n) {
+    var x = Number(n || 0);
+    if (x >= 1000) return (x / 1000).toFixed(2) + ' s';
+    return Math.round(x) + ' ms';
+  }
+  function fmtTime(ms) {
+    if (!ms) return '—';
+    var d = new Date(Number(ms));
+    return d.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  }
+  function providerClass(p) {
+    var v = String(p || '').toLowerCase();
+    if (v.indexOf('anthropic') >= 0) return 'anthropic';
+    if (v.indexOf('demo') >= 0) return 'demo';
+    return 'openai';
+  }
+  function statusClass(code) {
+    var c = Number(code || 0);
+    if (c >= 200 && c < 300) return 'ok';
+    if (c === 429) return 'warn';
+    return 'err';
+  }
+  function statusText(code) {
+    var c = Number(code || 0);
+    if (c === 0) return 'pending';
+    if (c === 429) return 'blocked 429';
+    return String(c);
+  }
+
+  function applyTheme(theme) {
+    document.documentElement.setAttribute('data-theme', theme);
+    $('theme-btn').textContent = theme === 'dark' ? 'Light mode' : 'Dark mode';
+    try { localStorage.setItem('tracecask-theme', theme); } catch (e) {}
+  }
+  try {
+    var saved = localStorage.getItem('tracecask-theme');
+    if (saved === 'light' || saved === 'dark') applyTheme(saved);
+  } catch (e) {}
+  $('theme-btn').addEventListener('click', function () {
+    var cur = document.documentElement.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
+    applyTheme(cur);
+  });
+
+  function fetchJson(url, opts) {
+    return fetch(url, opts).then(function (r) {
+      if (!r.ok) {
+        return r.text().then(function (t) { throw new Error(t || ('HTTP ' + r.status)); });
+      }
+      return r.json();
+    });
+  }
+
+  function loadStats() {
+    return fetchJson('/api/stats').then(function (s) { state.stats = s; renderKpis(); renderCost(); populateFilters(); });
+  }
+  function loadBudget() {
+    return fetchJson('/api/budget').then(function (b) { state.budget = b; renderBudget(); renderKpis(); });
+  }
+  function loadTraces() {
+    var qs = 'limit=100';
+    if (state.q) qs += '&q=' + encodeURIComponent(state.q);
+    if (state.provider) qs += '&provider=' + encodeURIComponent(state.provider);
+    if (state.model) qs += '&model=' + encodeURIComponent(state.model);
+    return fetchJson('/api/traces?' + qs).then(function (d) {
+      state.traces = d.traces || [];
+      renderTraces();
+    });
+  }
+  function refreshAll() {
+    return Promise.all([loadStats(), loadBudget(), loadTraces()]).then(function () {
+      setLive(true);
+    }).catch(function () { setLive(false); });
+  }
+
+  function setLive(ok) {
+    $('live-dot').classList.toggle('off', !ok);
+    $('live-text').textContent = ok ? 'live' : 'offline';
+  }
+
+  function renderKpis() {
+    var s = state.stats || {};
+    var b = state.budget || {};
+    $('kpi-today').textContent = fmtUsd(s.today_cost_usd || '0');
+    $('kpi-traces').textContent = fmtInt(s.total_requests || 0);
+    $('kpi-tokens').textContent = fmtInt(s.total_tokens || 0);
+    $('kpi-tokens-sub').textContent = fmtInt(s.total_input_tokens || 0) + ' in · ' + fmtInt(s.total_output_tokens || 0) + ' out · ' + fmtInt(s.total_cached_tokens || 0) + ' cached';
+    $('kpi-latency').textContent = fmtMs(s.avg_latency_ms || 0);
+    $('kpi-latency-sub').textContent = 'TTFT ' + fmtMs(s.avg_ttft_ms || 0);
+    $('budget-head').textContent = fmtUsd(b.today_spend_usd || '0') + ' / ' + fmtUsd(b.daily_budget_usd || '0');
+    var budget = Number(b.daily_budget_micro_usd || 0);
+    var today = Number(b.today_spend_micro_usd || 0);
+    var pct = budget > 0 ? Math.min(100, (today / budget) * 100) : 0;
+    $('budget-bar').style.width = pct.toFixed(1) + '%';
+    $('budget-bar-wrap').classList.toggle('over', !!b.exceeded);
+    if (!b.enabled) {
+      $('kpi-budget-sub').textContent = 'Budget disabled · cap ' + fmtUsd(b.daily_budget_usd || '0');
+    } else if (b.exceeded) {
+      $('kpi-budget-sub').textContent = 'KILL-SWITCH ACTIVE · requests blocked (429)';
+    } else {
+      $('kpi-budget-sub').textContent = 'Remaining ' + fmtUsd(b.remaining_usd || '0') + ' of ' + fmtUsd(b.daily_budget_usd || '0');
+    }
+  }
+
+  function renderBudget() {
+    var b = state.budget || {};
+    $('budget-today').textContent = fmtUsd(b.today_spend_usd || '0');
+    $('budget-remaining').textContent = fmtUsd(b.remaining_usd || '0');
+    if (document.activeElement !== $('budget-input')) {
+      $('budget-input').value = String(b.daily_budget_usd || '0.000000').replace(/0+$/, '').replace(/\.$/, '') || '0';
+    }
+    $('budget-toggle').checked = !!b.enabled;
+  }
+
+  function populateFilters() {
+    var models = (state.stats && state.stats.models) || [];
+    var providers = {};
+    var modelNames = {};
+    models.forEach(function (m) {
+      if (m.provider) providers[m.provider] = true;
+      if (m.model) modelNames[m.model] = true;
+    });
+    var psel = $('provider-filter');
+    var curP = state.provider;
+    psel.innerHTML = '<option value="">All providers</option>';
+    Object.keys(providers).sort().forEach(function (p) {
+      psel.innerHTML += '<option value="' + esc(p) + '">' + esc(p) + '</option>';
+    });
+    psel.value = curP;
+    var msel = $('model-filter');
+    var curM = state.model;
+    msel.innerHTML = '<option value="">All models</option>';
+    Object.keys(modelNames).sort().forEach(function (m) {
+      msel.innerHTML += '<option value="' + esc(m) + '">' + esc(m) + '</option>';
+    });
+    msel.value = curM;
+  }
+
+  function renderTraces() {
+    var body = $('traces-body');
+    var rows = state.traces || [];
+    if (rows.length === 0) {
+      body.innerHTML = '';
+      $('traces-empty').classList.remove('hidden');
+      return;
+    }
+    $('traces-empty').classList.add('hidden');
+    var html = '';
+    rows.forEach(function (t) {
+      var tokens = fmtInt(t.input_tokens) + ' / ' + fmtInt(t.output_tokens);
+      if (Number(t.cached_tokens || 0) > 0) tokens += ' · ' + fmtInt(t.cached_tokens) + ' cached';
+      var sel = state.selected && Number(state.selected.id) === Number(t.id) ? ' selected' : '';
+      html += '<tr class="' + sel + '" data-id="' + esc(t.id) + '">' +
+        '<td class="mono" style="color:var(--muted); white-space:nowrap">' + esc(fmtTime(t.created_at_ms)) + '</td>' +
+        '<td><span class="badge ' + providerClass(t.provider) + '">' + esc(t.provider || 'unknown') + '</span> <span class="mono">' + esc(t.model || '—') + '</span></td>' +
+        '<td><span class="badge ' + statusClass(t.status_code) + '">' + esc(statusText(t.status_code)) + '</span></td>' +
+        '<td class="mono">' + esc(fmtMs(t.ttft_ms)) + '</td>' +
+        '<td class="mono">' + esc(fmtMs(t.latency_ms)) + '</td>' +
+        '<td class="mono">' + esc(tokens) + '</td>' +
+        '<td class="mono" style="color:var(--accent-2)">' + esc(fmtUsd(t.cost_usd)) + '</td>' +
+        '<td class="mono" style="color:var(--muted)">' + esc(t.endpoint) + '</td>' +
+        '</tr>';
+    });
+    body.innerHTML = html;
+  }
+
+  function renderCost() {
+    var s = state.stats || {};
+    var models = s.models || [];
+    var tbody = $('models-body');
+    if (models.length === 0) {
+      tbody.innerHTML = '';
+      $('models-empty').classList.remove('hidden');
+    } else {
+      $('models-empty').classList.add('hidden');
+      var html = '';
+      models.forEach(function (m) {
+        html += '<tr>' +
+          '<td class="mono">' + esc(m.model || '—') + '</td>' +
+          '<td><span class="badge ' + providerClass(m.provider) + '">' + esc(m.provider || '—') + '</span></td>' +
+          '<td class="mono">' + fmtInt(m.requests) + '</td>' +
+          '<td class="mono">' + fmtInt(m.input_tokens) + '</td>' +
+          '<td class="mono">' + fmtInt(m.output_tokens) + '</td>' +
+          '<td class="mono">' + fmtInt(m.cached_tokens) + '</td>' +
+          '<td class="mono" style="color:var(--accent-2)">' + esc(fmtUsd(m.cost_usd)) + '</td>' +
+          '</tr>';
+      });
+      tbody.innerHTML = html;
+    }
+    var svg = $('cost-chart');
+    if (models.length === 0) {
+      svg.innerHTML = '<text x="280" y="112" text-anchor="middle" fill="var(--muted)" font-size="13" font-family="Inter, sans-serif">No model spend recorded yet</text>';
+      return;
+    }
+    var max = 0;
+    models.forEach(function (m) { max = Math.max(max, Number(m.cost_micro_usd || 0)); });
+    if (max <= 0) max = 1;
+    var rowH = 34;
+    var h = Math.max(120, 20 + models.slice(0, 6).length * rowH);
+    svg.setAttribute('viewBox', '0 0 560 ' + h);
+    var out = `<defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='0'><stop offset='0%' stop-color='#6ea8fe'/><stop offset='100%' stop-color='#70e0b4'/></linearGradient></defs>`;
+    models.slice(0, 6).forEach(function (m, i) {
+      var y = 14 + i * rowH;
+      var w = Math.max(3, (Number(m.cost_micro_usd || 0) / max) * 330);
+      var label = String(m.model || '—');
+      if (label.length > 22) label = label.slice(0, 21) + '…';
+      out += '<text x="0" y="' + (y + 13) + '" fill="var(--muted)" font-size="11.5" font-family="ui-monospace, monospace">' + esc(label) + '</text>';
+      out += '<rect x="175" y="' + y + '" width="' + w.toFixed(1) + '" height="18" rx="5" fill="url(#g)" opacity="0.9"/>';
+      out += '<text x="' + (182 + w) + '" y="' + (y + 13) + '" fill="var(--text)" font-size="11" font-family="ui-monospace, monospace">' + esc(fmtUsd(m.cost_usd)) + '</text>';
+    });
+    svg.innerHTML = out;
+  }
+
+  function parseJsonSafe(s) {
+    if (!s) return null;
+    try { return JSON.parse(s); } catch (e) { return null; }
+  }
+  function extractBlocks(content) {
+    if (content === null || content === undefined) return [];
+    if (typeof content === 'string') return [{ kind: 'text', text: content }];
+    if (Array.isArray(content)) {
+      var out = [];
+      content.forEach(function (b) {
+        if (!b) return;
+        if (typeof b === 'string') { out.push({ kind: 'text', text: b }); return; }
+        var type = b.type || 'text';
+        if (type === 'text') out.push({ kind: 'text', text: b.text || '' });
+        else if (type === 'thinking') out.push({ kind: 'thinking', text: b.thinking || b.text || '' });
+        else if (type === 'tool_use') out.push({ kind: 'tool', text: 'tool call · ' + (b.name || '') + '\n' + JSON.stringify(b.input || {}, null, 2) });
+        else if (type === 'tool_result') out.push({ kind: 'tool', text: 'tool result\n' + (typeof b.content === 'string' ? b.content : JSON.stringify(b.content || {}, null, 2)) });
+        else if (type === 'image') out.push({ kind: 'text', text: '[image]' });
+        else out.push({ kind: 'text', text: JSON.stringify(b) });
+      });
+      return out;
+    }
+    return [{ kind: 'text', text: String(content) }];
+  }
+  function renderMessages(reqObj, respObj, trace) {
+    var msgs = [];
+    if (reqObj && typeof reqObj === 'object') {
+      if (reqObj.system) {
+        var sysText = typeof reqObj.system === 'string' ? reqObj.system : JSON.stringify(reqObj.system);
+        msgs.push({ role: 'system', blocks: [{ kind: 'text', text: sysText }] });
+      }
+      if (Array.isArray(reqObj.messages)) {
+        reqObj.messages.forEach(function (m) {
+          msgs.push({ role: m.role || 'user', blocks: extractBlocks(m.content) });
+        });
+      } else if (reqObj.input) {
+        msgs.push({ role: 'user', blocks: extractBlocks(reqObj.input) });
+      } else if (reqObj.prompt) {
+        msgs.push({ role: 'user', blocks: extractBlocks(reqObj.prompt) });
+      }
+    } else if (trace.request_body) {
+      msgs.push({ role: 'request', blocks: [{ kind: 'text', text: trace.request_body }] });
+    }
+    var respBlocks = [];
+    var reasoning = '';
+    if (respObj && typeof respObj === 'object') {
+      if (Array.isArray(respObj.choices) && respObj.choices[0]) {
+        var c0 = respObj.choices[0];
+        var msg = c0.message || c0.delta || {};
+        if (msg.reasoning_content) reasoning += msg.reasoning_content + '\n';
+        if (msg.content) respBlocks = respBlocks.concat(extractBlocks(msg.content));
+        if (msg.tool_calls) {
+          msg.tool_calls.forEach(function (tc) {
+            var fn = tc.function || {};
+            respBlocks.push({ kind: 'tool', text: 'tool call · ' + (fn.name || '') + '\n' + (fn.arguments || '') });
+          });
+        }
+        if (respBlocks.length === 0 && c0.text) respBlocks = extractBlocks(c0.text);
+      } else if (respObj.content) {
+        respBlocks = extractBlocks(respObj.content);
+      } else if (respObj.output) {
+        respBlocks = extractBlocks(respObj.output);
+      } else if (respObj.output_text) {
+        respBlocks = [{ kind: 'text', text: respObj.output_text }];
+      }
+    }
+    if (respBlocks.length === 0 && trace.response_body) {
+      var sseText = '';
+      var lines = trace.response_body.split('\n');
+      lines.forEach(function (line) {
+        var trimmed = line.trim();
+        if (trimmed.indexOf('data:') !== 0) return;
+        var payload = trimmed.slice(5).trim();
+        if (!payload || payload === '[DONE]') return;
+        var obj = parseJsonSafe(payload);
+        if (!obj) return;
+        if (obj.choices && obj.choices[0]) {
+          var d = obj.choices[0].delta || obj.choices[0].message || {};
+          if (d.reasoning_content) reasoning += d.reasoning_content;
+          if (typeof d.content === 'string') sseText += d.content;
+        } else if (obj.type === 'content_block_delta' && obj.delta) {
+          if (obj.delta.text) sseText += obj.delta.text;
+        } else if (obj.type === 'message_start' && obj.message && obj.message.content) {
+          obj.message.content.forEach(function (b) { if (b && b.text) sseText += b.text; });
+        }
+      });
+      if (sseText.length > 0) respBlocks = [{ kind: 'text', text: sseText }];
+      else respBlocks = [{ kind: 'text', text: trace.response_body }];
+    }
+    if (trace.error_message) {
+      respBlocks = [{ kind: 'text', text: 'Error: ' + trace.error_message }];
+    }
+    if (reasoning.trim().length > 0) {
+      msgs.push({ role: 'assistant', blocks: [{ kind: 'thinking', text: reasoning.trim() }] });
+    }
+    if (respBlocks.length > 0 && respBlocks[0].text !== '') {
+      msgs.push({ role: 'assistant', blocks: respBlocks });
+    }
+    if (msgs.length === 0) return '<div class="msg"><div class="role">empty</div><pre>No conversation content captured.</pre></div>';
+    var html = '';
+    msgs.forEach(function (m) {
+      var cls = m.role === 'system' ? 'system' : (m.role === 'assistant' ? 'assistant' : (m.role === 'tool' ? 'tool' : 'user'));
+      html += '<div class="msg ' + cls + '"><div class="role">' + esc(m.role) + '</div>';
+      m.blocks.forEach(function (b) {
+        if (b.kind === 'tool') html += '<div class="tool-call">' + esc(b.text) + '</div>';
+        else if (b.kind === 'thinking') html += '<pre style="color:var(--muted); font-style:italic">' + esc(b.text) + '</pre>';
+        else html += '<pre>' + esc(b.text) + '</pre>';
+      });
+      html += '</div>';
+    });
+    return html;
+  }
+
+  function openTrace(id) {
+    fetchJson('/api/traces/' + id).then(function (t) {
+      state.selected = t;
+      renderTraces();
+      renderInspector(t);
+      $('drawer').classList.add('open');
+      $('drawer').setAttribute('aria-hidden', 'false');
+    }).catch(function (e) { toast('Failed to open trace: ' + e.message); });
+  }
+  function closeDrawer() {
+    $('drawer').classList.remove('open');
+    $('drawer').setAttribute('aria-hidden', 'true');
+    state.selected = null;
+    renderTraces();
+  }
+  function renderInspector(t) {
+    $('inspect-title').innerHTML = '<span class="badge ' + providerClass(t.provider) + '">' + esc(t.provider || 'unknown') + '</span> <span class="mono">' + esc(t.model || '—') + '</span>';
+    $('inspect-meta').textContent = (t.method || '') + ' ' + (t.endpoint || '') + ' · ' + fmtTime(t.created_at_ms) + ' · ' + statusText(t.status_code);
+    var lat = Math.max(1, Number(t.latency_ms || 0));
+    var ttft = Math.max(0, Math.min(lat, Number(t.ttft_ms || 0)));
+    var ttftPct = Math.max(2, (ttft / lat) * 100);
+    var reqObj = parseJsonSafe(t.request_body);
+    var respObj = parseJsonSafe(t.response_body);
+    var html = '';
+    html += '<div class="subhead">Timing</div>';
+    html += '<div class="timing"><div class="ttft" style="width:' + ttftPct.toFixed(1) + '%"></div><div class="gen" style="width:' + (100 - ttftPct).toFixed(1) + '%"></div></div>';
+    html += '<div class="timing-labels"><span>TTFT ' + esc(fmtMs(t.ttft_ms)) + '</span><span>Total ' + esc(fmtMs(t.latency_ms)) + '</span></div>';
+    html += '<div class="inspect-grid">' +
+      '<div class="stat-box"><div class="k">Exact Cost</div><div class="v" style="color:var(--accent-2)">' + esc(fmtUsd(t.cost_usd)) + '</div></div>' +
+      '<div class="stat-box"><div class="k">Micro USD</div><div class="v">' + fmtInt(t.cost_micro_usd) + '</div></div>' +
+      '<div class="stat-box"><div class="k">Stream</div><div class="v">' + (t.is_stream ? 'SSE' : 'JSON') + '</div></div>' +
+      '<div class="stat-box"><div class="k">Input Tokens</div><div class="v">' + fmtInt(t.input_tokens) + '</div></div>' +
+      '<div class="stat-box"><div class="k">Cached Tokens</div><div class="v">' + fmtInt(t.cached_tokens) + '</div></div>' +
+      '<div class="stat-box"><div class="k">Output Tokens</div><div class="v">' + fmtInt(t.output_tokens) + '</div></div>' +
+      '</div>';
+    html += '<div class="subhead">Conversation</div>';
+    html += renderMessages(reqObj, respObj, t);
+    html += '<div class="subhead">Headers (redacted)</div>';
+    html += '<pre class="raw">' + esc(prettyHeaders(t.request_headers_json, t.response_headers_json)) + '</pre>';
+    html += '<div class="subhead" style="display:flex; align-items:center; justify-content:space-between">Raw JSON <button class="btn sm" id="raw-toggle">Show</button></div>';
+    html += '<pre class="raw hidden" id="raw-json">' + esc(JSON.stringify(t, null, 2)) + '</pre>';
+    $('drawer-body').innerHTML = html;
+    var btn = $('raw-toggle');
+    if (btn) btn.addEventListener('click', function () {
+      var el = $('raw-json');
+      var hidden = el.classList.toggle('hidden');
+      btn.textContent = hidden ? 'Show' : 'Hide';
+    });
+  }
+  function prettyHeaders(reqH, respH) {
+    var a = parseJsonSafe(reqH);
+    var b = parseJsonSafe(respH);
+    return 'REQUEST\n' + JSON.stringify(a || {}, null, 2) + '\n\nRESPONSE\n' + JSON.stringify(b || {}, null, 2);
+  }
+
+  function switchTab(tab) {
+    state.tab = tab;
+    document.querySelectorAll('.tab').forEach(function (b) { b.classList.toggle('active', b.getAttribute('data-tab') === tab); });
+    ['traces', 'cost', 'connect'].forEach(function (name) {
+      $('section-' + name).classList.toggle('active', name === tab);
+    });
+  }
+  document.querySelectorAll('.tab').forEach(function (b) {
+    b.addEventListener('click', function () { switchTab(b.getAttribute('data-tab')); });
+  });
+
+  var searchTimer = null;
+  $('q').addEventListener('input', function () {
+    state.q = $('q').value.trim();
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(function () { loadTraces(); }, 180);
+  });
+  $('provider-filter').addEventListener('change', function () { state.provider = $('provider-filter').value; loadTraces(); });
+  $('model-filter').addEventListener('change', function () { state.model = $('model-filter').value; loadTraces(); });
+  $('refresh-btn').addEventListener('click', function () { refreshAll().then(function () { toast('Refreshed'); }); });
+  $('clear-btn').addEventListener('click', function () {
+    if (!window.confirm('Delete all stored traces?')) return;
+    fetch('/api/traces', { method: 'DELETE' }).then(function () { toast('Traces cleared'); refreshAll(); });
+  });
+  $('traces-body').addEventListener('click', function (e) {
+    var tr = e.target.closest ? e.target.closest('tr[data-id]') : null;
+    if (tr) openTrace(Number(tr.getAttribute('data-id')));
+  });
+  $('close-drawer').addEventListener('click', closeDrawer);
+
+  $('budget-save').addEventListener('click', function () {
+    var usd = $('budget-input').value.trim();
+    var enabled = $('budget-toggle').checked;
+    var payload = { daily_budget_usd: usd, budget_enabled: enabled };
+    fetch('/api/budget', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })
+      .then(function (r) { return r.json(); })
+      .then(function (b) { state.budget = b; renderBudget(); renderKpis(); toast(enabled ? 'Guardrail armed' : 'Guardrail disabled'); })
+      .catch(function (e) { toast('Budget update failed: ' + e.message); });
+  });
+
+  $('demo-btn').addEventListener('click', function () {
+    fetch('/api/demo-trace', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
+      .then(function (r) { return r.json(); })
+      .then(function (t) { toast('Demo trace recorded'); refreshAll(); if (t && t.id) openTrace(t.id); })
+      .catch(function (e) { toast('Demo failed: ' + e.message); });
+  });
+
+  function connectOrigin() {
+    return window.location.origin;
+  }
+  function renderConnect() {
+    var origin = connectOrigin();
+    $('origin-code').textContent = origin;
+    $('snippet-claude').textContent =
+      'export ANTHROPIC_BASE_URL="' + origin + '"\n' +
+      'export ANTHROPIC_API_KEY="sk-ant-your-key"\n' +
+      'claude';
+    $('snippet-cursor').textContent =
+      'OpenAI Base URL: ' + origin + '/v1\n' +
+      'API Key:        your-openai-key (stored locally)';
+    $('snippet-codex').textContent =
+      'export OPENAI_BASE_URL="' + origin + '/v1"\n' +
+      'export OPENAI_API_KEY="sk-your-key"\n' +
+      'codex';
+    $('snippet-openai').textContent =
+      'from openai import OpenAI\n' +
+      'client = OpenAI(\n' +
+      '    base_url="' + origin + '/v1",\n' +
+      '    api_key="sk-your-key",\n' +
+      ')\n' +
+      'client.chat.completions.create(\n' +
+      '    model="gpt-4o-mini",\n' +
+      '    messages=[{"role": "user", "content": "hello"}],\n' +
+      ')';
+    $('snippet-anthropic').textContent =
+      'from anthropic import Anthropic\n' +
+      'client = Anthropic(\n' +
+      '    base_url="' + origin + '",\n' +
+      '    api_key="sk-ant-your-key",\n' +
+      ')\n' +
+      'client.messages.create(\n' +
+      '    model="claude-sonnet-4-5",\n' +
+      '    max_tokens=256,\n' +
+      '    messages=[{"role": "user", "content": "hello"}],\n' +
+      ')';
+    $('snippet-ollama').textContent =
+      'tracecask up --openai-upstream http://127.0.0.1:11434\n' +
+      'export OPENAI_BASE_URL="' + origin + '/v1"\n' +
+      'export OPENAI_API_KEY="ollama"\n' +
+      'curl ' + origin + '/v1/chat/completions \\\n' +
+      '  -H "Content-Type: application/json" \\\n' +
+      '  -d \'{"model":"ollama/llama3.3","messages":[{"role":"user","content":"hi"}]}\'';
+  }
+
+  document.querySelectorAll('.copy-btn').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var key = btn.getAttribute('data-snippet');
+      var text = $('snippet-' + key).textContent;
+      var done = function () { btn.textContent = 'Copied'; setTimeout(function () { btn.textContent = 'Copy'; }, 1200); };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(done).catch(function () { toast('Copy failed'); });
+      } else {
+        try {
+          var ta = document.createElement('textarea');
+          ta.value = text;
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand('copy');
+          document.body.removeChild(ta);
+          done();
+        } catch (e) { toast('Copy failed'); }
+      }
+    });
+  });
+
+  document.addEventListener('keydown', function (e) {
+    var tag = (e.target && e.target.tagName) || '';
+    var typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+    if (e.key === '/' && !typing) { e.preventDefault(); $('q').focus(); return; }
+    if (e.key === 'Escape') { closeDrawer(); return; }
+    if (e.key === 'r' && !typing) { refreshAll(); return; }
+    if (!typing && (e.key === 'j' || e.key === 'k')) {
+      if (state.traces.length === 0) return;
+      var idx = -1;
+      if (state.selected) {
+        state.traces.forEach(function (t, i) { if (Number(t.id) === Number(state.selected.id)) idx = i; });
+      }
+      if (e.key === 'j') idx = Math.min(state.traces.length - 1, idx + 1);
+      else idx = Math.max(0, idx - 1);
+      openTrace(state.traces[idx].id);
+    }
+  });
+
+  function initEvents() {
+    if (typeof EventSource === 'undefined') return;
+    var es = new EventSource('/api/events');
+    es.onopen = function () { setLive(true); };
+    es.onerror = function () { setLive(false); };
+    es.addEventListener('trace', function () { loadStats(); loadBudget(); loadTraces(); });
+  }
+
+  renderConnect();
+  switchTab('traces');
+  refreshAll();
+  initEvents();
+})();
+</script>
+</body>
+</html>"#
+}

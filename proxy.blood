@@ -1,0 +1,1090 @@
+namespace tracecask
+
+pub struct UsageInfo {
+    pub input_tokens: u64 = 0,
+    pub output_tokens: u64 = 0,
+    pub cached_tokens: u64 = 0,
+    pub model: str = "",
+    pub is_stream: bool = false,
+}
+
+pub fn provider_for_path(path: str) -> str {
+    if path == "/v1/messages" { "anthropic" } else { "openai" }
+}
+
+pub fn default_upstream(provider: str) -> str {
+    if provider == "anthropic" { "https://api.anthropic.com" } else { "https://api.openai.com" }
+}
+
+pub fn is_sse_content_type(content_type: str) -> bool {
+    let lower: str = std.text.lower(content_type)
+    lower.contains("text/event-stream")
+}
+
+pub fn build_upstream_url(base: str, path: str, query: str) -> str {
+    let cut: u64 = base.len()
+    while cut > 0 && base.byte(cut - 1) == 47u8 {
+        cut -= 1
+    }
+    let out: str = std.text.with_capacity(base.len() + path.len() + query.len() + 4)
+    out.push(base[0..cut])
+    if path.len() == 0 {
+        out.push("/")
+    } else if path.byte(0) == 47u8 {
+        out.push(path)
+    } else {
+        out.push("/")
+        out.push(path)
+    }
+    if query.len() > 0 {
+        out.push("?")
+        out.push(query)
+    }
+    out
+}
+
+/// Headers not forwarded to the upstream: hop-by-hop framing headers and the
+/// TraceCask-only override header.
+pub fn should_forward_request_header(name: str) -> bool {
+    let n: str = name
+    !(n.eq_ignore_ascii_case("host")
+        || n.eq_ignore_ascii_case("content-length")
+        || n.eq_ignore_ascii_case("connection")
+        || n.eq_ignore_ascii_case("keep-alive")
+        || n.eq_ignore_ascii_case("proxy-connection")
+        || n.eq_ignore_ascii_case("transfer-encoding")
+        || n.eq_ignore_ascii_case("te")
+        || n.eq_ignore_ascii_case("trailer")
+        || n.eq_ignore_ascii_case("upgrade")
+        || n.eq_ignore_ascii_case("accept-encoding")
+        || n.eq_ignore_ascii_case("x-tracecask-upstream"))
+}
+
+priv fn parse_json(body: str) -> Option<std.json.Value> {
+    match (try std.json.decode_value_bytes(body, 128u64)) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+priv fn obj_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys[i] == key {
+                    return .Some(values[i].clone())
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn val_u64(v: std.json.Value) -> u64 {
+    match v {
+        .Number { value } => std.num.parse_u64(value.text) ?? 0u64,
+        .Str { value } => std.num.parse_u64(value) ?? 0u64,
+        _ => 0u64,
+    }
+}
+
+priv fn val_str(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        _ => "",
+    }
+}
+
+priv fn val_bool(v: std.json.Value) -> bool {
+    match v {
+        .Bool { value } => value,
+        _ => false,
+    }
+}
+
+priv fn get_u64_field(v: std.json.Value, key: str) -> u64 {
+    match obj_get(v, key) {
+        .Some(x) => val_u64(x),
+        .None => 0u64,
+    }
+}
+
+priv fn get_str_field(v: std.json.Value, key: str) -> str {
+    match obj_get(v, key) {
+        .Some(x) => val_str(x),
+        .None => "",
+    }
+}
+
+pub fn extract_request_model(body: str) -> str {
+    match parse_json(body) {
+        .Some(root) => get_str_field(root, "model"),
+        .None => "",
+    }
+}
+
+pub fn detect_stream_request(body: str) -> bool {
+    match parse_json(body) {
+        .Some(root) => match obj_get(root, "stream") {
+            .Some(v) => val_bool(v),
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn apply_usage_json(mut out: UsageInfo, usage: std.json.Value, provider: str) {
+    if provider == "anthropic" {
+        let inp: u64 = get_u64_field(usage, "input_tokens")
+        let cached: u64 = get_u64_field(usage, "cache_read_input_tokens")
+        if inp > 0 || cached > 0 {
+            out.input_tokens = inp + cached
+        }
+        let outp: u64 = get_u64_field(usage, "output_tokens")
+        if outp > 0 {
+            out.output_tokens = outp
+        }
+        if cached > 0 {
+            out.cached_tokens = cached
+        }
+    } else {
+        let p: u64 = get_u64_field(usage, "prompt_tokens")
+        let i: u64 = get_u64_field(usage, "input_tokens")
+        let inp: u64 = if p > 0 { p } else { i }
+        if inp > 0 {
+            out.input_tokens = inp
+        }
+        let c: u64 = get_u64_field(usage, "completion_tokens")
+        let o: u64 = get_u64_field(usage, "output_tokens")
+        let outp: u64 = if c > 0 { c } else { o }
+        if outp > 0 {
+            out.output_tokens = outp
+        }
+        match obj_get(usage, "prompt_tokens_details") {
+            .Some(d) => {
+                let cached: u64 = get_u64_field(d, "cached_tokens")
+                if cached > 0 {
+                    out.cached_tokens = cached
+                }
+            }
+            .None => (),
+        }
+        match obj_get(usage, "input_tokens_details") {
+            .Some(d) => {
+                let cached: u64 = get_u64_field(d, "cached_tokens")
+                if cached > 0 {
+                    out.cached_tokens = cached
+                }
+            }
+            .None => (),
+        }
+    }
+}
+
+priv fn apply_sse_event(mut out: UsageInfo, root: std.json.Value, provider: str) {
+    let ty: str = get_str_field(root, "type")
+    if provider == "anthropic" {
+        if ty == "message_start" {
+            match obj_get(root, "message") {
+                .Some(msg) => {
+                    let m: str = get_str_field(msg, "model")
+                    if m.len() > 0 {
+                        out.model = m
+                    }
+                    match obj_get(msg, "usage") {
+                        .Some(u) => apply_usage_json(mut out, u, provider),
+                        .None => (),
+                    }
+                }
+                .None => (),
+            }
+        } else {
+            let m: str = get_str_field(root, "model")
+            if m.len() > 0 {
+                out.model = m
+            }
+            match obj_get(root, "usage") {
+                .Some(u) => apply_usage_json(mut out, u, provider),
+                .None => (),
+            }
+        }
+    } else {
+        let m: str = get_str_field(root, "model")
+        if m.len() > 0 {
+            out.model = m
+        }
+        match obj_get(root, "usage") {
+            .Some(u) => apply_usage_json(mut out, u, provider),
+            .None => (),
+        }
+    }
+}
+
+pub fn extract_usage_from_sse(body: str, provider: str) -> UsageInfo {
+    let out: UsageInfo = UsageInfo { is_stream: true }
+    for line in body.lines() {
+        let trimmed: str = line.trim()
+        if !trimmed.starts_with("data:") {
+            continue
+        }
+        let payload: str = trimmed[5..].trim()
+        if payload.len() == 0 || payload == "[DONE]" {
+            continue
+        }
+        match parse_json(payload) {
+            .Some(root) => apply_sse_event(mut out, root, provider),
+            .None => (),
+        }
+    }
+    out
+}
+
+pub fn extract_usage_from_json(body: str, provider: str) -> UsageInfo {
+    let out: UsageInfo = UsageInfo {}
+    match parse_json(body) {
+        .Some(root) => {
+            let m: str = get_str_field(root, "model")
+            if m.len() > 0 {
+                out.model = m
+            }
+            match obj_get(root, "usage") {
+                .Some(u) => apply_usage_json(mut out, u, provider),
+                .None => (),
+            }
+        }
+        .None => (),
+    }
+    out
+}
+
+/// Picks the model name from a response body if present, else from the request.
+pub fn extract_response_model(body: str) -> str {
+    match parse_json(body) {
+        .Some(root) => get_str_field(root, "model"),
+        .None => "",
+    }
+}
+
+priv fn trim_range(raw: [u8], a0: u64, b0: u64) -> (u64, u64) {
+    let a: u64 = a0
+    let b: u64 = b0
+    while a < b && (raw[a] == 32u8 || raw[a] == 9u8) {
+        a += 1
+    }
+    while b > a && (raw[b - 1] == 32u8 || raw[b - 1] == 9u8) {
+        b -= 1
+    }
+    (a, b)
+}
+
+/// Serializes a raw HTTP/1.1 header block into a JSON object with sensitive
+/// header values replaced by `[REDACTED]`.
+pub fn headers_json_from_raw(raw: [u8], span: std.bytes.Span) -> str {
+    let obj: std.json.ObjectBuilder = std.json.object()
+    let start: u64 = span.off.to_u64()
+    let end: u64 = start + span.len.to_u64()
+    if end > raw.len {
+        return "{}"
+    }
+    let at: u64 = start
+    while at < end {
+        let eol: u64 = std.bytes.find_byte(raw, at, end, 10u8)
+        let line_end: u64 = if eol > at && raw[eol - 1] == 13u8 { eol - 1 } else { eol }
+        let colon: u64 = std.bytes.find_byte(raw, at, line_end, 58u8)
+        if colon > at && colon < line_end {
+            let (na, nb) = trim_range(raw, at, colon)
+            let (va, vb) = trim_range(raw, colon + 1, line_end)
+            let name: str = std.text.from_utf8_slice(raw[na..nb]) ?? ""
+            let value: str = std.text.from_utf8_slice(raw[va..vb]) ?? ""
+            if name.len() > 0 {
+                let redacted: str = redact_header_value(name, value)
+                obj.push(name, std.json.Value.Str { value: redacted })
+            }
+        }
+        if eol >= end {
+            break
+        }
+        at = eol + 1
+    }
+    std.text.show(obj.finish())
+}
+
+pub fn request_headers_json(req: http.Request) -> str {
+    let raw: [u8] = req.rx.view_of()
+    headers_json_from_raw(raw, req.head.headers)
+}
+
+/// Serializes validated response headers to JSON, redacting sensitive values.
+pub fn client_headers_json(headers: http.ClientHeaders) -> str {
+    let obj: std.json.ObjectBuilder = std.json.object()
+    for e in headers.entries() {
+        let name: str = e.name
+        let value: str = std.text.from_utf8_slice(e.value.view_of()) ?? ""
+        let redacted: str = redact_header_value(name, value)
+        obj.push(name, std.json.Value.Str { value: redacted })
+    }
+    std.text.show(obj.finish())
+}
+
+pub struct HeaderPair {
+    pub name: str = "",
+    pub value: str = "",
+}
+
+pub fn request_header_pairs(raw: [u8], span: std.bytes.Span) -> Vec<HeaderPair> {
+    let out: Vec<HeaderPair> = []
+    let start: u64 = span.off.to_u64()
+    let end: u64 = start + span.len.to_u64()
+    if end > raw.len {
+        return out
+    }
+    let at: u64 = start
+    while at < end {
+        let eol: u64 = std.bytes.find_byte(raw, at, end, 10u8)
+        let line_end: u64 = if eol > at && raw[eol - 1] == 13u8 { eol - 1 } else { eol }
+        let colon: u64 = std.bytes.find_byte(raw, at, line_end, 58u8)
+        if colon > at && colon < line_end {
+            let (na, nb) = trim_range(raw, at, colon)
+            let (va, vb) = trim_range(raw, colon + 1, line_end)
+            let name: str = std.text.from_utf8_slice(raw[na..nb]) ?? ""
+            let value: str = std.text.from_utf8_slice(raw[va..vb]) ?? ""
+            if name.len() > 0 {
+                out.push(HeaderPair { name, value })
+            }
+        }
+        if eol >= end {
+            break
+        }
+        at = eol + 1
+    }
+    out
+}
+
+priv fn val_text(v: std.json.Value) -> str {
+    match v {
+        .Number { value } => value.text.clone(),
+        .Str { value } => value.clone(),
+        _ => "",
+    }
+}
+
+priv fn val_bool_loose(v: std.json.Value) -> bool {
+    match v {
+        .Bool { value } => value,
+        .Number { value } => (std.num.parse_i64(value.text) ?? 0) != 0,
+        .Str { value } => value == "true" || value == "1",
+        _ => false,
+    }
+}
+
+pub struct ServerConfig {
+    pub db_path: str = ":memory:",
+    pub openai_upstream: str = "",
+    pub anthropic_upstream: str = "",
+}
+
+pub struct FlightState {
+    pub conn_key: u64,
+    pub flight_id: u64,
+    pub provider: str,
+    pub endpoint: str,
+    pub method: str,
+    pub model: str,
+    pub session_id: str,
+    pub request_headers_json: str,
+    pub request_body: str,
+    pub redaction_enabled: bool,
+    pub request_stream: bool,
+    pub started_ms: i64,
+    pub started_ns: u64,
+    pub first_chunk_ns: u64,
+    pub status_code: i64,
+    pub response_headers_json: str,
+    pub response_stream: bool,
+    pub response_body: std.bytes.Bytes,
+    pub error_message: str,
+    pub finalized: bool,
+}
+
+pub const ROUTE_UI: u32 = 1u32
+pub const ROUTE_HEALTH: u32 = 2u32
+pub const ROUTE_TRACES: u32 = 3u32
+pub const ROUTE_TRACE_DETAIL: u32 = 4u32
+pub const ROUTE_TRACES_DELETE: u32 = 5u32
+pub const ROUTE_STATS: u32 = 6u32
+pub const ROUTE_BUDGET_GET: u32 = 7u32
+pub const ROUTE_BUDGET_POST: u32 = 8u32
+pub const ROUTE_DEMO: u32 = 9u32
+pub const ROUTE_EVENTS: u32 = 10u32
+pub const ROUTE_PROXY_CHAT: u32 = 11u32
+pub const ROUTE_PROXY_RESPONSES: u32 = 12u32
+pub const ROUTE_PROXY_MODELS: u32 = 13u32
+pub const ROUTE_PROXY_MESSAGES: u32 = 14u32
+pub const ROUTE_TRACE_DELETE: u32 = 15u32
+
+pub fn budget_exceeded_json() -> str {
+    r#"{"error":{"type":"tracecask_budget_exceeded","message":"Daily USD budget exceeded","guardrail":"daily_usd_budget"}}"#
+}
+
+priv fn json_resp(status: u16, body: str) -> http.Response {
+    let r: http.Response = http.Response.text(status, body.clone())
+    http.Response.with_content_type(move r, "application/json")
+}
+
+priv fn html_resp(body: str) -> http.Response {
+    let r: http.Response = http.Response.text(200u16, body.clone())
+    http.Response.with_content_type(move r, "text/html; charset=utf-8")
+}
+
+priv fn hex_val(b: u8) -> i64 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_i64() }
+    if b >= 65u8 && b <= 70u8 { return (b - 55u8).to_i64() }
+    if b >= 97u8 && b <= 102u8 { return (b - 87u8).to_i64() }
+    -1i64
+}
+
+pub fn url_decode(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let n: u64 = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b == 43u8 {
+            out.push_byte(32u8)
+            i += 1
+            continue
+        }
+        if b == 37u8 && i + 2u64 < n {
+            let h1: i64 = hex_val(s.byte(i + 1u64))
+            let h2: i64 = hex_val(s.byte(i + 2u64))
+            if h1 >= 0 && h2 >= 0 {
+                out.push_byte((h1 * 16i64 + h2).to_u8())
+                i += 3u64
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn query_param(query: str, key: str) -> str {
+    for part in query.split("&") {
+        let i: u64 = 0
+        let eq: u64 = 0
+        let found: bool = false
+        while i < part.len() {
+            if part.byte(i) == 61u8 {
+                eq = i
+                found = true
+                break
+            }
+            i += 1
+        }
+        if found {
+            let name: str = part[0..eq].trim()
+            if name == key {
+                return url_decode(part[eq + 1u64..part.len()].trim())
+            }
+        }
+    }
+    ""
+}
+
+pub fn make_demo_trace() -> Trace {
+    let cost = calculate_cost("gpt-4o-mini", 128u64, 64u64, 16u64)
+    Trace {
+        provider: "demo",
+        model: "gpt-4o-mini",
+        endpoint: "/v1/chat/completions",
+        method: "POST",
+        status_code: 200i64,
+        is_stream: false,
+        ttft_ms: 182i64,
+        latency_ms: 642i64,
+        input_tokens: 128i64,
+        output_tokens: 64i64,
+        cached_tokens: 16i64,
+        cost_micro_usd: cost.micro_usd,
+        cost_usd: cost.cost_usd.clone(),
+        session_id: "demo-session",
+        request_headers_json: r#"{"Authorization":"[REDACTED]","Content-Type":"application/json","X-TraceCask-Demo":"1"}"#,
+        request_body: r#"{"model":"gpt-4o-mini","messages":[{"role":"system","content":"You are a concise local assistant."},{"role":"user","content":"Summarize why exact decimal cost tracking matters for LLM agents."}]}"#,
+        response_headers_json: r#"{"content-type":"application/json"}"#,
+        response_body: r#"{"id":"demo-1","model":"gpt-4o-mini","choices":[{"message":{"role":"assistant","content":"Floating-point drift hides sub-cent spend; exact decimal ledgers keep budgets and invoices trustworthy to the micro-dollar."}}],"usage":{"prompt_tokens":128,"completion_tokens":64,"prompt_tokens_details":{"cached_tokens":16}}}"#,
+        error_message: "",
+    }
+}
+
+pub fn save_trace(db_path: str, t0: Trace) -> Option<Trace> needs { std.sys.Fs, std.sys.Clock } {
+    let db = match (try open_db(db_path)) {
+        .Ok(d) => d,
+        .Err(_) => return .None,
+    }
+    let created: i64 = if t0.created_at_ms > 0i64 { t0.created_at_ms } else { now_ms() }
+    let stored = Trace { created_at_ms: created, ..t0.clone() }
+    let res: Result<i64, bsqlite.Error> = try insert_trace(mut db, stored)
+    match res {
+        .Ok(id) => {
+            close_db(move db)
+            let out = Trace { id, ..stored }
+            .Some(out)
+        }
+        .Err(_) => {
+            close_db(move db)
+            .None
+        }
+    }
+}
+
+pub fn load_gate(db_path: str) -> Option<(BudgetState, bool)> needs { std.sys.Fs, std.sys.Clock } {
+    let db = match (try open_db(db_path)) {
+        .Ok(d) => d,
+        .Err(_) => return .None,
+    }
+    let b: BudgetState = match (try budget_allows(mut db)) {
+        .Ok(v) => v,
+        .Err(_) => {
+            close_db(move db)
+            return .None
+        }
+    }
+    let r: bool = match (try redaction_enabled(mut db)) {
+        .Ok(v) => v,
+        .Err(_) => {
+            close_db(move db)
+            return .None
+        }
+    }
+    close_db(move db)
+    .Some((b, r))
+}
+
+pub fn persist_flight(db_path: str, st: FlightState) -> Option<Trace> needs { std.sys.Fs, std.sys.Clock } {
+    let now_ns: u64 = std.perf.now_ns()
+    let elapsed_ns: u64 = if now_ns >= st.started_ns { now_ns - st.started_ns } else { 0u64 }
+    let latency_raw: u64 = (elapsed_ns + 999_999u64) / 1_000_000u64
+    let latency: i64 = if latency_raw < 1u64 { 1i64 } else { latency_raw.to_i64() }
+    let ttft_ns: u64 = if st.first_chunk_ns > st.started_ns { st.first_chunk_ns - st.started_ns } else { elapsed_ns }
+    let ttft_raw: u64 = (ttft_ns + 999_999u64) / 1_000_000u64
+    let ttft: i64 = if ttft_raw < 1u64 { 1i64 } else { ttft_raw.to_i64() }
+    let raw_body: [u8] = st.response_body.view_of()
+    let body: str = std.text.from_utf8_lossy(raw_body)
+    let is_stream: bool = st.response_stream || st.request_stream || body.contains("data:")
+    let usage: UsageInfo = if is_stream && body.contains("data:") {
+        extract_usage_from_sse(body, st.provider)
+    } else {
+        extract_usage_from_json(body, st.provider)
+    }
+    let model: str = if usage.model.len() > 0 { usage.model.clone() } else { st.model.clone() }
+    let cost: CostEstimate = calculate_cost(model, usage.input_tokens, usage.output_tokens, usage.cached_tokens)
+    let red_body: str = redact_payload(st.redaction_enabled, body)
+    let red_err: str = redact_payload(st.redaction_enabled, st.error_message)
+    let status: i64 = if st.status_code > 0 { st.status_code } else { 502i64 }
+    let t = Trace {
+        provider: st.provider.clone(),
+        model,
+        endpoint: st.endpoint.clone(),
+        method: st.method.clone(),
+        status_code: status,
+        is_stream,
+        ttft_ms: ttft,
+        latency_ms: latency,
+        input_tokens: usage.input_tokens.to_i64(),
+        output_tokens: usage.output_tokens.to_i64(),
+        cached_tokens: usage.cached_tokens.to_i64(),
+        cost_micro_usd: cost.micro_usd,
+        cost_usd: cost.cost_usd.clone(),
+        session_id: st.session_id.clone(),
+        request_headers_json: st.request_headers_json.clone(),
+        request_body: st.request_body.clone(),
+        response_headers_json: st.response_headers_json.clone(),
+        response_body: red_body,
+        error_message: red_err,
+    }
+    save_trace(db_path, t)
+}
+
+pub fn finalize_flight_state(db_path: str, st: FlightState) needs { std.sys.Fs, std.sys.Clock, http.SseHub } {
+    match persist_flight(db_path, st) {
+        .Some(t) => {
+            let json_text: str = std.json.encode(t)
+            let _ = http.SseHub.publish("traces", http.SseFrame { event: "trace", id: "", data: json_text })
+        }
+        .None => (),
+    }
+}
+
+pub fn publish_saved(db_path: str, t: Trace) -> Option<Trace> needs { std.sys.Fs, std.sys.Clock, http.SseHub } {
+    match save_trace(db_path, t) {
+        .Some(tr) => {
+            let json_text: str = std.json.encode(tr)
+            let _ = http.SseHub.publish("traces", http.SseFrame { event: "trace", id: "", data: json_text })
+            .Some(tr)
+        }
+        .None => .None,
+    }
+}
+
+priv fn api_list(db_path: str, limit: u64, offset: u64, q: str, provider: str, model: str) -> http.Response needs { std.sys.Fs } {
+    let db = match (try open_db(db_path)) {
+        .Ok(d) => d,
+        .Err(_) => return json_resp(500u16, error_body_json("storage_error", "Could not open trace database")),
+    }
+    let rows = match (try list_traces(mut db, QueryFilter { limit, offset, q: q.clone(), provider: provider.clone(), model: model.clone() })) {
+        .Ok(v) => v,
+        .Err(_) => {
+            close_db(move db)
+            return json_resp(500u16, error_body_json("storage_error", "Could not list traces"))
+        }
+    }
+    let count: i64 = match (try count_traces(mut db)) {
+        .Ok(v) => v,
+        .Err(_) => {
+            close_db(move db)
+            return json_resp(500u16, error_body_json("storage_error", "Could not count traces"))
+        }
+    }
+    close_db(move db)
+    let env = TracesEnvelope { traces: rows, count, limit: limit.to_i64(), offset: offset.to_i64() }
+    json_resp(200u16, std.json.encode(env))
+}
+
+priv fn api_get(db_path: str, id: i64) -> http.Response needs { std.sys.Fs } {
+    let db = match (try open_db(db_path)) {
+        .Ok(d) => d,
+        .Err(_) => return json_resp(500u16, error_body_json("storage_error", "Could not open trace database")),
+    }
+    let found: Option<Trace> = match (try get_trace(mut db, id)) {
+        .Ok(v) => v,
+        .Err(_) => {
+            close_db(move db)
+            return json_resp(500u16, error_body_json("storage_error", "Could not read trace"))
+        }
+    }
+    close_db(move db)
+    match found {
+        .Some(t) => json_resp(200u16, std.json.encode(t)),
+        .None => json_resp(404u16, error_body_json("not_found", "Trace not found")),
+    }
+}
+
+priv fn api_clear(db_path: str) -> http.Response needs { std.sys.Fs } {
+    let db = match (try open_db(db_path)) {
+        .Ok(d) => d,
+        .Err(_) => return json_resp(500u16, error_body_json("storage_error", "Could not open trace database")),
+    }
+    let res: Result<i64, bsqlite.Error> = try clear_traces(mut db)
+    close_db(move db)
+    match res {
+        .Ok(n) => json_resp(200u16, std.json.encode(DeletedPayload { deleted: n, ok: true })),
+        .Err(_) => json_resp(500u16, error_body_json("storage_error", "Could not clear traces")),
+    }
+}
+
+priv fn api_delete_one(db_path: str, id: i64) -> http.Response needs { std.sys.Fs } {
+    let db = match (try open_db(db_path)) {
+        .Ok(d) => d,
+        .Err(_) => return json_resp(500u16, error_body_json("storage_error", "Could not open trace database")),
+    }
+    let res: Result<i64, bsqlite.Error> = try delete_trace(mut db, id)
+    close_db(move db)
+    match res {
+        .Ok(n) => json_resp(200u16, std.json.encode(DeletedPayload { deleted: n, ok: true })),
+        .Err(_) => json_resp(500u16, error_body_json("storage_error", "Could not delete trace")),
+    }
+}
+
+priv fn api_stats(db_path: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let db = match (try open_db(db_path)) {
+        .Ok(d) => d,
+        .Err(_) => return json_resp(500u16, error_body_json("storage_error", "Could not open trace database")),
+    }
+    let s: Stats = match (try get_stats(mut db)) {
+        .Ok(v) => v,
+        .Err(_) => {
+            close_db(move db)
+            return json_resp(500u16, error_body_json("storage_error", "Could not compute stats"))
+        }
+    }
+    close_db(move db)
+    json_resp(200u16, std.json.encode(s))
+}
+
+priv fn api_budget_get(db_path: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let db = match (try open_db(db_path)) {
+        .Ok(d) => d,
+        .Err(_) => return json_resp(500u16, error_body_json("storage_error", "Could not open trace database")),
+    }
+    let b: BudgetState = match (try get_budget(mut db)) {
+        .Ok(v) => v,
+        .Err(_) => {
+            close_db(move db)
+            return json_resp(500u16, error_body_json("storage_error", "Could not read budget"))
+        }
+    }
+    close_db(move db)
+    json_resp(200u16, std.json.encode(b))
+}
+
+priv fn api_budget_post(db_path: str, body: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let budget_micro: i64 = -1i64
+    let enabled_opt: Option<bool> = .None
+    match parse_json(body) {
+        .Some(root) => {
+            match obj_get(root, "daily_budget_usd") {
+                .Some(v) => {
+                    let txt: str = val_text(v)
+                    if txt.len() > 0 {
+                        budget_micro = usd_to_micro(txt)
+                    }
+                }
+                .None => (),
+            }
+            match obj_get(root, "daily_budget_micro_usd") {
+                .Some(v) => {
+                    let txt: str = val_text(v)
+                    budget_micro = std.num.parse_i64(txt) ?? -1i64
+                }
+                .None => (),
+            }
+            match obj_get(root, "budget_enabled") {
+                .Some(v) => enabled_opt = .Some(val_bool_loose(v)),
+                .None => match obj_get(root, "enabled") {
+                    .Some(v) => enabled_opt = .Some(val_bool_loose(v)),
+                    .None => (),
+                },
+            }
+        }
+        .None => (),
+    }
+    let db = match (try open_db(db_path)) {
+        .Ok(d) => d,
+        .Err(_) => return json_resp(500u16, error_body_json("storage_error", "Could not open trace database")),
+    }
+    let current: BudgetState = match (try get_budget(mut db)) {
+        .Ok(v) => v,
+        .Err(_) => {
+            close_db(move db)
+            return json_resp(500u16, error_body_json("storage_error", "Could not read budget"))
+        }
+    }
+    let new_micro: i64 = if budget_micro >= 0i64 { budget_micro } else { current.daily_budget_micro_usd }
+    let new_enabled: bool = match enabled_opt {
+        .Some(v) => v,
+        .None => current.enabled,
+    }
+    let saved: Result<(), bsqlite.Error> = try set_budget(mut db, new_micro, new_enabled)
+    match saved {
+        .Ok(_) => (),
+        .Err(_) => {
+            close_db(move db)
+            return json_resp(500u16, error_body_json("storage_error", "Could not update budget"))
+        }
+    }
+    let updated: BudgetState = match (try get_budget(mut db)) {
+        .Ok(v) => v,
+        .Err(_) => {
+            close_db(move db)
+            return json_resp(500u16, error_body_json("storage_error", "Could not read budget"))
+        }
+    }
+    close_db(move db)
+    json_resp(200u16, std.json.encode(updated))
+}
+
+priv fn build_upstream_request(method: http.Method, url: str, pairs: Vec<HeaderPair>, body: [u8]) -> http.ClientRequest fails { http.InvalidHeader } {
+    let up0 = http.ClientRequest.new(method, url)
+    let up1 = up0
+    for p in pairs {
+        if should_forward_request_header(p.name) {
+            let _ = up1.headers.set(p.name, p.value)?
+        }
+    }
+    if body.len > 0u64 {
+        let owned: Vec<u8> = []
+        owned.push_bytes(body)
+        up1.with_bytes_body(move owned)
+    } else {
+        up1
+    }
+}
+
+priv fn drop_flights(move flights: std.sync.Mutex<Vec<FlightState>>) {
+    let _items = std.sync.Mutex.into_inner<Vec<FlightState>>(move flights)
+}
+
+pub layer TraceCaskService(cfg: ServerConfig): http.Exchange needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.SseHub } {
+    let flights: std.sync.Mutex<Vec<FlightState>> = std.sync.Mutex.new<Vec<FlightState>>([])
+    let next_id: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(1u64)
+    defer drop_flights(move flights)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/", ROUTE_UI)?
+        b.add(http.Method.Get, "/api/health", ROUTE_HEALTH)?
+        b.add(http.Method.Get, "/api/traces", ROUTE_TRACES)?
+        b.add(http.Method.Get, "/api/traces/{id}", ROUTE_TRACE_DETAIL)?
+        b.add(http.Method.Delete, "/api/traces", ROUTE_TRACES_DELETE)?
+        b.add(http.Method.Delete, "/api/traces/{id}", ROUTE_TRACE_DELETE)?
+        b.add(http.Method.Get, "/api/stats", ROUTE_STATS)?
+        b.add(http.Method.Get, "/api/budget", ROUTE_BUDGET_GET)?
+        b.add(http.Method.Post, "/api/budget", ROUTE_BUDGET_POST)?
+        b.add(http.Method.Post, "/api/demo-trace", ROUTE_DEMO)?
+        b.add(http.Method.Get, "/api/events", ROUTE_EVENTS)?
+        b.add(http.Method.Post, "/v1/chat/completions", ROUTE_PROXY_CHAT)?
+        b.add(http.Method.Post, "/v1/responses", ROUTE_PROXY_RESPONSES)?
+        b.add(http.Method.Get, "/v1/models", ROUTE_PROXY_MODELS)?
+        b.add(http.Method.Post, "/v1/messages", ROUTE_PROXY_MESSAGES)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        match meta.route_id {
+            ROUTE_UI => http.Outcome.Reply(html_resp(ui_html())),
+            ROUTE_HEALTH => http.Outcome.Reply(json_resp(200u16, health_json())),
+            ROUTE_TRACES => {
+                let query: str = std.text.from_utf8_lossy(req.query())
+                let limit: u64 = std.num.parse_u64(query_param(query, "limit")) ?? 50u64
+                let offset: u64 = std.num.parse_u64(query_param(query, "offset")) ?? 0u64
+                let q: str = query_param(query, "q")
+                let provider: str = query_param(query, "provider")
+                let model: str = query_param(query, "model")
+                http.Outcome.Reply(api_list(cfg.db_path, limit, offset, q, provider, model))
+            }
+            ROUTE_TRACE_DETAIL => {
+                let id_str: str = req.param(0) ?? ""
+                let id: i64 = std.num.parse_i64(id_str) ?? -1i64
+                if id < 0i64 {
+                    http.Outcome.Reply(json_resp(400u16, error_body_json("bad_request", "Invalid trace id")))
+                } else {
+                    http.Outcome.Reply(api_get(cfg.db_path, id))
+                }
+            }
+            ROUTE_TRACES_DELETE => http.Outcome.Reply(api_clear(cfg.db_path)),
+            ROUTE_TRACE_DELETE => {
+                let id_str: str = req.param(0) ?? ""
+                let id: i64 = std.num.parse_i64(id_str) ?? -1i64
+                if id < 0i64 {
+                    http.Outcome.Reply(json_resp(400u16, error_body_json("bad_request", "Invalid trace id")))
+                } else {
+                    http.Outcome.Reply(api_delete_one(cfg.db_path, id))
+                }
+            }
+            ROUTE_STATS => http.Outcome.Reply(api_stats(cfg.db_path)),
+            ROUTE_BUDGET_GET => http.Outcome.Reply(api_budget_get(cfg.db_path)),
+            ROUTE_BUDGET_POST => {
+                let body_text: str = std.text.from_utf8_lossy(req.body_bytes())
+                http.Outcome.Reply(api_budget_post(cfg.db_path, body_text))
+            }
+            ROUTE_DEMO => {
+                let demo: Trace = make_demo_trace()
+                match publish_saved(cfg.db_path, demo) {
+                    .Some(t) => http.Outcome.Reply(json_resp(201u16, std.json.encode(t))),
+                    .None => http.Outcome.Reply(json_resp(500u16, error_body_json("storage_error", "Could not save demo trace"))),
+                }
+            }
+            ROUTE_EVENTS => http.Outcome.Sse { head: http.ResponseHead.sse() },
+            ROUTE_PROXY_CHAT | ROUTE_PROXY_RESPONSES | ROUTE_PROXY_MODELS | ROUTE_PROXY_MESSAGES => {
+                let path: str = match meta.route_id {
+                    ROUTE_PROXY_CHAT => "/v1/chat/completions",
+                    ROUTE_PROXY_RESPONSES => "/v1/responses",
+                    ROUTE_PROXY_MODELS => "/v1/models",
+                    _ => "/v1/messages",
+                }
+                let provider: str = provider_for_path(path)
+                let method: http.Method = req.method()
+                let method_name: str = http.method_name(method)
+                let body_text: str = std.text.from_utf8_lossy(req.body_bytes())
+                let model_req: str = extract_request_model(body_text)
+                let stream_req: bool = detect_stream_request(body_text)
+                let raw_headers: [u8] = req.rx.view_of()
+                let hjson: str = headers_json_from_raw(raw_headers, req.head.headers)
+                let pairs: Vec<HeaderPair> = request_header_pairs(raw_headers, req.head.headers)
+                let query_text: str = std.text.from_utf8_lossy(req.query())
+                let gate: Option<(BudgetState, bool)> = load_gate(cfg.db_path)
+                match gate {
+                    .Some(pair) => {
+                        let (budget, redaction_on) = pair
+                        let req_body_redacted: str = redact_payload(redaction_on, body_text)
+                        if budget.exceeded {
+                            let blocked = Trace {
+                                provider: provider.clone(),
+                                model: model_req.clone(),
+                                endpoint: path.clone(),
+                                method: method_name.clone(),
+                                status_code: 429i64,
+                                cost_usd: "0.000000",
+                                cost_micro_usd: 0i64,
+                                request_headers_json: hjson.clone(),
+                                request_body: req_body_redacted.clone(),
+                                error_message: "Daily USD budget exceeded",
+                            }
+                            let _ = publish_saved(cfg.db_path, blocked)
+                            http.Outcome.Reply(json_resp(429u16, budget_exceeded_json()))
+                        } else {
+                            let upstream_base: str = ""
+                            let header_override: Option<str> = req.header("X-TraceCask-Upstream")
+                            if header_override is .Some(v) {
+                                if v.len() > 0 {
+                                    upstream_base = v.clone()
+                                }
+                            }
+                            if upstream_base.len() == 0 {
+                                let env_name: str = if provider == "anthropic" { "TRACECASK_ANTHROPIC_UPSTREAM" } else { "TRACECASK_OPENAI_UPSTREAM" }
+                                let ev: Option<str> = std.sys.Env.var(env_name)
+                                if ev is .Some(v) {
+                                    if v.len() > 0 {
+                                        upstream_base = v.clone()
+                                    }
+                                }
+                            }
+                            if upstream_base.len() == 0 {
+                                upstream_base = if provider == "anthropic" { cfg.anthropic_upstream.clone() } else { cfg.openai_upstream.clone() }
+                            }
+                            if upstream_base.len() == 0 {
+                                upstream_base = default_upstream(provider)
+                            }
+                            let url: str = build_upstream_url(upstream_base, path, query_text)
+                            let built = try build_upstream_request(method, url, pairs, req.body_bytes())
+                            match built {
+                                .Ok(up) => {
+                                    let fid: u64 = next_id.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                                    let conn_key: u64 = meta.conn_id.raw()
+                                    let session_id: str = req.header("x-session-id") ?? (req.header("x-tracecask-session") ?? "")
+                                    let st = FlightState {
+                                        conn_key,
+                                        flight_id: fid,
+                                        provider: provider.clone(),
+                                        endpoint: path.clone(),
+                                        method: method_name.clone(),
+                                        model: model_req.clone(),
+                                        session_id,
+                                        request_headers_json: hjson.clone(),
+                                        request_body: req_body_redacted.clone(),
+                                        redaction_enabled: redaction_on,
+                                        request_stream: stream_req,
+                                        started_ms: now_ms(),
+                                        started_ns: std.perf.now_ns(),
+                                        first_chunk_ns: 0u64,
+                                        status_code: 0i64,
+                                        response_headers_json: "{}",
+                                        response_stream: false,
+                                        response_body: std.bytes.Bytes.new(),
+                                        error_message: "",
+                                        finalized: false,
+                                    }
+                                    std.sync.Mutex.with<Vec<FlightState>, ()>(flights, |mut list: Vec<FlightState>| {
+                                        let kept: Vec<FlightState> = []
+                                        for i in 0..list.len() {
+                                            if !list[i].finalized && list[i].conn_key != conn_key {
+                                                kept.push(list[i].clone())
+                                            }
+                                        }
+                                        list = kept
+                                        list.push(st.clone())
+                                    })
+                                    http.Outcome.Pipe { upstream: up, flight: http.FlightId.new(fid) }
+                                }
+                                .Err(_) => http.Outcome.Reply(json_resp(400u16, error_body_json("bad_request", "Invalid request headers"))),
+                            }
+                        }
+                    }
+                    .None => http.Outcome.Reply(json_resp(500u16, error_body_json("storage_error", "Could not open trace database"))),
+                }
+            }
+            _ => http.Outcome.Reply(json_resp(404u16, error_body_json("not_found", "Route not found"))),
+        }
+    }
+
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        if meta.route_id == ROUTE_EVENTS {
+            let _ = http.SseHub.subscribe(meta.conn_id, "traces")
+            return
+        }
+        if meta.route_id >= ROUTE_PROXY_CHAT && meta.route_id <= ROUTE_PROXY_MESSAGES {
+            let key: u64 = meta.conn_id.raw()
+            let status: i64 = head.status.to_i64()
+            let header_json: str = client_headers_json(head.headers)
+            let ct: str = head.content_type() ?? ""
+            let is_sse: bool = is_sse_content_type(ct)
+            std.sync.Mutex.with<Vec<FlightState>, ()>(flights, |mut list: Vec<FlightState>| {
+                for i in 0..list.len() {
+                    if list[i].conn_key == key && !list[i].finalized {
+                        list[i].status_code = status
+                        list[i].response_headers_json = header_json.clone()
+                        list[i].response_stream = is_sse
+                        break
+                    }
+                }
+            })
+        }
+    }
+
+    fn pipe_chunk(meta: http.RequestMeta, flight: http.FlightId, chunk: [u8], done: bool, mut out: std.bytes.Bytes) -> http.PullStep {
+        let _ = meta
+        let fid: u64 = flight.raw()
+        if chunk.len() > 0u64 {
+            out.push_bytes(chunk)
+        }
+        let now_ns: u64 = std.perf.now_ns()
+        let finished: Option<FlightState> = .None
+        std.sync.Mutex.with<Vec<FlightState>, ()>(flights, |mut list: Vec<FlightState>| {
+            for i in 0..list.len() {
+                if list[i].flight_id == fid && !list[i].finalized {
+                    if chunk.len() > 0u64 {
+                        if list[i].first_chunk_ns == 0u64 {
+                            list[i].first_chunk_ns = now_ns
+                        }
+                        list[i].response_body.push_bytes(chunk)
+                    }
+                    if list[i].status_code == 0i64 {
+                        list[i].status_code = 200i64
+                    }
+                    if done {
+                        list[i].finalized = true
+                        finished = .Some(list[i].clone())
+                    }
+                    break
+                }
+            }
+        })
+        if finished is .Some(st) {
+            finalize_flight_state(cfg.db_path, st)
+        }
+        if done { http.PullStep.Done } else { http.PullStep.More }
+    }
+
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        if meta.route_id >= ROUTE_PROXY_CHAT && meta.route_id <= ROUTE_PROXY_MESSAGES {
+            let key: u64 = meta.conn_id.raw()
+            let finished: Option<FlightState> = .None
+            let reason_msg: str = match reason {
+                .Closed => "",
+                .IoError => "upstream connection error",
+                _ => "stream closed early",
+            }
+            std.sync.Mutex.with<Vec<FlightState>, ()>(flights, |mut list: Vec<FlightState>| {
+                let kept: Vec<FlightState> = []
+                for i in 0..list.len() {
+                    if list[i].conn_key == key {
+                        if !list[i].finalized {
+                            list[i].finalized = true
+                            if list[i].error_message.len() == 0 {
+                                list[i].error_message = reason_msg.clone()
+                            }
+                            finished = .Some(list[i].clone())
+                        }
+                    } else {
+                        kept.push(list[i].clone())
+                    }
+                }
+                list = kept
+            })
+            if finished is .Some(st) {
+                finalize_flight_state(cfg.db_path, st)
+            }
+        }
+    }
+}

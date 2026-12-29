@@ -1,13 +1,267 @@
 namespace tracecask
 
-pub fn greet() -> str {
-    "hello from tracecask\n"
+priv fn out(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(s) ?? ()
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(greet())?
+priv fn err_out(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
 }
 
-test "greets" {
-    assert greet() == "hello from tracecask\n"
+pub fn usage_text() -> str {
+    let s: str = std.text.with_capacity(1200u64)
+    s.push("TraceCask ${VERSION} — the zero-Docker local LLM trace studio\n\n")
+    s.push("USAGE:\n")
+    s.push("  tracecask up [options]               Start the proxy + Web Studio\n")
+    s.push("  tracecask stats [--db PATH] [--json] Print spend and token totals\n")
+    s.push("  tracecask version                    Print the version\n")
+    s.push("  tracecask --help                     Show this help\n\n")
+    s.push("UP OPTIONS:\n")
+    s.push("  --host ADDR                  Bind address (default 127.0.0.1)\n")
+    s.push("  --port PORT                  Bind port (default 4318)\n")
+    s.push("  --db PATH                    SQLite path (default ~/.tracecask/traces.db)\n")
+    s.push("  --daily-budget-usd AMOUNT    Enable the daily USD hard guardrail\n")
+    s.push("  --openai-upstream URL        Default https://api.openai.com\n")
+    s.push("  --anthropic-upstream URL     Default https://api.anthropic.com\n\n")
+    s.push("ENVIRONMENT:\n")
+    s.push("  TRACECASK_OPENAI_UPSTREAM    Override the OpenAI-compatible upstream\n")
+    s.push("  TRACECASK_ANTHROPIC_UPSTREAM Override the Anthropic upstream\n")
+    s.push("  X-TraceCask-Upstream         Per-request upstream override header\n")
+    s
+}
+
+priv fn default_db_path() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("HOME") {
+        .Some(home) => "${home}/.tracecask/traces.db",
+        .None => "./tracecask.db",
+    }
+}
+
+priv fn split_flag(s: str) -> (str, str) {
+    let n: u64 = s.len()
+    let i: u64 = 0
+    while i < n {
+        if s.byte(i) == 61u8 {
+            return (s[0..i].clone(), s[i + 1u64..n].clone())
+        }
+        i += 1
+    }
+    (s.clone(), "")
+}
+
+priv fn parse_host(host: str) -> u32 {
+    let parts: Vec<str> = host.split(".")
+    if parts.len() != 4u64 {
+        return 2130706433u32
+    }
+    let a: u64 = std.num.clamp(std.num.parse_u64(parts[0]) ?? 127u64, 0u64, 255u64)
+    let b: u64 = std.num.clamp(std.num.parse_u64(parts[1]) ?? 0u64, 0u64, 255u64)
+    let c: u64 = std.num.clamp(std.num.parse_u64(parts[2]) ?? 0u64, 0u64, 255u64)
+    let d: u64 = std.num.clamp(std.num.parse_u64(parts[3]) ?? 1u64, 0u64, 255u64)
+    ((a << 24u64) | (b << 16u64) | (c << 8u64) | d).to_u32()
+}
+
+priv fn apply_initial_budget(db_path: str, usd_text: str) -> bool needs { std.sys.Fs } {
+    let db = match (try open_db(db_path)) {
+        .Ok(d) => d,
+        .Err(_) => return false,
+    }
+    let micro: i64 = usd_to_micro(usd_text)
+    let res: Result<(), bsqlite.Error> = try set_budget(mut db, micro, true)
+    close_db(move db)
+    res.is_ok()
+}
+
+priv fn print_stats(db_path: str, as_json: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let db = match (try open_db(db_path)) {
+        .Ok(d) => d,
+        .Err(_) => {
+            err_out("tracecask: could not open database at ${db_path}")
+            return 1u8
+        }
+    }
+    let s: Stats = match (try get_stats(mut db)) {
+        .Ok(v) => v,
+        .Err(_) => {
+            close_db(move db)
+            err_out("tracecask: could not read stats")
+            return 1u8
+        }
+    }
+    close_db(move db)
+    if as_json {
+        let js: str = std.json.encode(s)
+        out("${js}\n")
+        return 0u8
+    }
+    out("TraceCask stats\n")
+    out("  requests:      ${s.total_requests}\n")
+    out("  tokens:        ${s.total_tokens} (input ${s.total_input_tokens} · output ${s.total_output_tokens} · cached ${s.total_cached_tokens})\n")
+    out("  total cost:    $$${s.total_cost_usd}\n")
+    out("  today cost:    $$${s.today_cost_usd}\n")
+    out("  avg latency:   ${s.avg_latency_ms} ms\n")
+    out("  avg TTFT:      ${s.avg_ttft_ms} ms\n")
+    if s.models.len() > 0 {
+        out("\n  model breakdown:\n")
+        for m in s.models {
+            out("    ${m.model} (${m.provider})  requests=${m.requests}  in=${m.input_tokens} out=${m.output_tokens} cached=${m.cached_tokens}  cost=$$${m.cost_usd}\n")
+        }
+    }
+    0u8
+}
+
+priv fn serve_and_block(cfg: ServerConfig, addr: u32, port: u16) -> ()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Env }
+    fails { std.sys.IoError, http.RouteConflict } {
+    let client_cfg: http.ClientReactorConfig = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
+    let pipe_cfg: http.PipeConfig = http.PipeConfig { client: client_cfg }
+    provide {
+        http.DnsLookup,
+        http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([7u8; 16]), http.SseHubConfig {}),
+        http.Ticker.None,
+        http.WorkerLane.None,
+        http.PipeLane.Live(pipe_cfg),
+        TraceCaskService(cfg),
+    } {
+        let listener = http.listen_on(addr, port)?
+        defer { std.sys.Net.close_quiet(move listener) }
+        http.serve_exchange_on(listener, http.ServeOptions {})?
+    }
+}
+
+priv fn run_up(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let host: str = "127.0.0.1"
+    let port: u16 = 4318u16
+    let db_path: str = default_db_path()
+    let openai_up: str = ""
+    let anthropic_up: str = ""
+    let budget_text: str = ""
+    let i: u64 = 1u64
+    while i < args.len() {
+        let (key, inline_val) = split_flag(args[i])
+        let has_inline: bool = inline_val.len() > 0
+        let val: str = if has_inline { inline_val } else if i + 1u64 < args.len() { args[i + 1u64].clone() } else { "" }
+        if key == "--help" || key == "-h" {
+            out(usage_text())
+            return 0u8
+        } else if key == "--host" {
+            host = val.clone()
+        } else if key == "--port" {
+            port = (std.num.parse_u64(val) ?? 4318u64).to_u16()
+        } else if key == "--db" {
+            db_path = val.clone()
+        } else if key == "--openai-upstream" {
+            openai_up = val.clone()
+        } else if key == "--anthropic-upstream" {
+            anthropic_up = val.clone()
+        } else if key == "--daily-budget-usd" {
+            budget_text = val.clone()
+        } else {
+            err_out("tracecask: ignoring unknown option ${key}")
+        }
+        if has_inline { i += 1u64 } else { i += 2u64 }
+    }
+    if openai_up.len() == 0 {
+        openai_up = default_upstream("openai")
+    }
+    if anthropic_up.len() == 0 {
+        anthropic_up = default_upstream("anthropic")
+    }
+    let budget_note: str = if budget_text.len() > 0 {
+        if apply_initial_budget(db_path, budget_text) {
+            "enabled · $$${budget_text}"
+        } else {
+            "failed to set budget"
+        }
+    } else {
+        "disabled"
+    }
+    let base_url: str = "http://${host}:${port}"
+    out("\n  TraceCask ${VERSION} · local LLM trace studio\n")
+    out("  ─────────────────────────────────────────────\n")
+    out("  Web Studio   ${base_url}\n")
+    out("  Proxy API    ${base_url}/v1\n")
+    out("  SQLite       ${db_path}\n")
+    out("  OpenAI    -> ${openai_up}\n")
+    out("  Anthropic -> ${anthropic_up}\n")
+    out("  Budget       ${budget_note}\n\n")
+    out("  Point your tools at TraceCask:\n")
+    out("    export OPENAI_BASE_URL=\"${base_url}/v1\"\n")
+    out("    export ANTHROPIC_BASE_URL=\"${base_url}\"\n\n")
+    let cfg = ServerConfig {
+        db_path: db_path.clone(),
+        openai_upstream: openai_up.clone(),
+        anthropic_upstream: anthropic_up.clone(),
+    }
+    let addr: u32 = parse_host(host)
+    let ok: bool = try {
+        serve_and_block(cfg, addr, port)?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            err_out("tracecask: I/O error while serving (is port ${port} already in use?)")
+            false
+        },
+        e => {
+            err_out("tracecask: server route error: ${e}")
+            false
+        },
+    }
+    if ok { 0u8 } else { 1u8 }
+}
+
+priv fn cli_main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let args: Vec<str> = std.os.args()
+    let cmd: str = if args.len() > 0u64 { args[0].clone() } else { "" }
+    if cmd == "version" || cmd == "--version" || cmd == "-v" {
+        out("tracecask ${VERSION}\n")
+        return 0u8
+    }
+    if cmd == "help" || cmd == "--help" || cmd == "-h" || cmd == "" {
+        out(usage_text())
+        return if cmd == "" { 1u8 } else { 0u8 }
+    }
+    if cmd == "stats" {
+        let db_path: str = default_db_path()
+        let as_json: bool = false
+        let i: u64 = 1u64
+        while i < args.len() {
+            let (key, inline_val) = split_flag(args[i])
+            if key == "--json" {
+                as_json = true
+                i += 1u64
+            } else if key == "--db" {
+                if inline_val.len() > 0 {
+                    db_path = inline_val
+                    i += 1u64
+                } else if i + 1u64 < args.len() {
+                    db_path = args[i + 1u64].clone()
+                    i += 2u64
+                } else {
+                    i += 1u64
+                }
+            } else {
+                i += 1u64
+            }
+        }
+        return print_stats(db_path, as_json)
+    }
+    if cmd == "up" {
+        return run_up(args)
+    }
+    err_out("tracecask: unknown command '${cmd}'")
+    out(usage_text())
+    2u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        cli_main()
+    }
+}
+
+test "usage mentions commands" {
+    let u = usage_text()
+    assert u.contains("tracecask up")
+    assert u.contains("tracecask stats")
 }

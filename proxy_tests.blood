@@ -1,0 +1,87 @@
+namespace tracecask
+
+test "proxy: openai json usage" {
+    let body = r#"{"id":"x","model":"gpt-4o","choices":[{"message":{"content":"hi"}}],"usage":{"prompt_tokens":120,"completion_tokens":30,"prompt_tokens_details":{"cached_tokens":40}}}"#
+    let u = extract_usage_from_json(body, "openai")
+    assert u.input_tokens == 120
+    assert u.output_tokens == 30
+    assert u.cached_tokens == 40
+    assert u.model == "gpt-4o"
+    assert !u.is_stream
+}
+
+test "proxy: openai responses-style json usage" {
+    let body = r#"{"model":"gpt-5-mini","usage":{"input_tokens":55,"output_tokens":9,"input_tokens_details":{"cached_tokens":5}}}"#
+    let u = extract_usage_from_json(body, "openai")
+    assert u.input_tokens == 55
+    assert u.output_tokens == 9
+    assert u.cached_tokens == 5
+}
+
+test "proxy: openai sse usage" {
+    let body = "data: {\"id\":\"a\",\"model\":\"gpt-4o-mini\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: {\"id\":\"a\",\"model\":\"gpt-4o-mini\",\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":25,\"prompt_tokens_details\":{\"cached_tokens\":50}}}\n\ndata: [DONE]\n"
+    let u = extract_usage_from_sse(body, "openai")
+    assert u.input_tokens == 100
+    assert u.output_tokens == 25
+    assert u.cached_tokens == 50
+    assert u.model == "gpt-4o-mini"
+    assert u.is_stream
+}
+
+test "proxy: openai sse without usage degrades to zero tokens" {
+    let body = "data: {\"model\":\"gpt-4o\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n"
+    let u = extract_usage_from_sse(body, "openai")
+    assert u.input_tokens == 0
+    assert u.output_tokens == 0
+    assert u.model == "gpt-4o"
+}
+
+test "proxy: anthropic json usage" {
+    let body = r#"{"id":"msg","type":"message","model":"claude-sonnet-4-5","usage":{"input_tokens":10,"output_tokens":20,"cache_read_input_tokens":5}}"#
+    let u = extract_usage_from_json(body, "anthropic")
+    assert u.input_tokens == 15
+    assert u.output_tokens == 20
+    assert u.cached_tokens == 5
+    assert u.model == "claude-sonnet-4-5"
+}
+
+test "proxy: anthropic sse usage" {
+    let body = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-sonnet-4-5\",\"usage\":{\"input_tokens\":12,\"cache_read_input_tokens\":3,\"output_tokens\":1}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"hi\"}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":7}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n"
+    let u = extract_usage_from_sse(body, "anthropic")
+    assert u.input_tokens == 15
+    assert u.cached_tokens == 3
+    assert u.output_tokens == 7
+    assert u.model == "claude-sonnet-4-5"
+    assert u.is_stream
+}
+
+test "proxy: request inspection and routing helpers" {
+    assert detect_stream_request(r#"{"model":"gpt-4o","stream":true}"#)
+    assert !detect_stream_request(r#"{"model":"gpt-4o"}"#)
+    assert detect_stream_request("not json") == false
+    assert extract_request_model(r#"{"model":"claude-opus-4-1"}"#) == "claude-opus-4-1"
+    assert provider_for_path("/v1/messages") == "anthropic"
+    assert provider_for_path("/v1/chat/completions") == "openai"
+    assert is_sse_content_type("text/event-stream; charset=utf-8")
+    assert !is_sse_content_type("application/json")
+}
+
+test "proxy: upstream url building" {
+    assert build_upstream_url("http://127.0.0.1:9000", "/v1/chat/completions", "") == "http://127.0.0.1:9000/v1/chat/completions"
+    assert build_upstream_url("https://api.openai.com/", "/v1/chat/completions", "a=1") == "https://api.openai.com/v1/chat/completions?a=1"
+    assert build_upstream_url("https://proxy.example/api", "v1/messages", "") == "https://proxy.example/api/v1/messages"
+}
+
+test "proxy: request headers are redacted in json" {
+    let raw: [u8] = std.bytes.of_str("Authorization: Bearer sk-secret-1234567890\r\nContent-Type: application/json\r\nX-Api-Key: sk-ant-api03-zzzzzzzzzz\r\nX-Custom: sk-other-1234567890\r\n")
+    let span: std.bytes.Span = std.bytes.Span { off: 0u32, len: raw.len().to_u32() }
+    let json = headers_json_from_raw(raw, span)
+    assert !json.contains("sk-secret-1234567890")
+    assert !json.contains("sk-ant-api03-zzzzzzzzzz")
+    assert !json.contains("sk-other-1234567890")
+    assert json.contains("[REDACTED]")
+    assert json.contains("Content-Type")
+    assert json.contains("application/json")
+    let trimmed = json.trim()
+    assert trimmed.starts_with("{\"")
+}
