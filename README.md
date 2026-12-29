@@ -2,14 +2,78 @@
 
 **The single-binary, zero-Docker local studio for LLM & AI agent traces, exact token costs, spend guardrails, and prompt replay — built in Blood `0.0.26`.**
 
-Self-hosting Langfuse requires **7 Docker containers and 16 GiB RAM** minimum. **TraceCask** replaces that entire local stack with **one native binary (<10 MB) using <10 MB RAM** and a single local SQLite file.
+Self-hosting Langfuse requires **7 Docker containers and 16 GiB RAM** minimum. **TraceCask** replaces that entire local stack with **one native binary (<8 MB) using ~6 MB RAM idle** and a single local SQLite file.
+
+## Install
+
+```sh
+# Linux / macOS (one line)
+curl -fsSL https://raw.githubusercontent.com/YoouC1/tracecask/main/install.sh | sh
+
+# Windows PowerShell
+irm https://raw.githubusercontent.com/YoouC1/tracecask/main/install.ps1 | iex
+
+# Homebrew (formula in Formula/tracecask.rb)
+brew install --formula ./Formula/tracecask.rb
+
+# From source (Blood 0.0.26)
+blood build tracecask.main --opt 3 -o ./tracecask
+```
+
+The shell installer detects OS/architecture, downloads the release archive, verifies its SHA-256 checksum from `SHA256SUMS.txt`, installs to `~/.local/bin` (override with `TRACECASK_INSTALL_DIR`), and runs `tracecask version`. Point `TRACECASK_RELEASE_BASE_URL` at any directory hosting the release assets to install offline or from a mirror.
+
+## Quick Start
+
+```sh
+# Start the proxy + embedded Web Studio on http://127.0.0.1:4318
+tracecask up --port 4318 --db ~/.tracecask/traces.db --daily-budget-usd 10.00
+
+# Point clients at it
+export OPENAI_BASE_URL="http://127.0.0.1:4318/v1"
+export ANTHROPIC_BASE_URL="http://127.0.0.1:4318"
+
+# Live terminal tail (follows new traces as they arrive)
+tracecask tail --count 5
+tracecask tail --db ~/.tracecask/traces.db --count 1
+
+# Export redacted traces with exact decimal costs
+tracecask export --format jsonl --provider openai --limit 50
+tracecask export --format csv --model claude-sonnet-4-5 --out traces.csv
+
+# Totals from the CLI
+tracecask stats
+tracecask stats --json
+tracecask version
+tracecask --help
+```
+
+## Measured Benchmarks
+
+Measured on this Linux host with the compiled binary via [`benchmarks/bench.py`](benchmarks/bench.py) — full methodology and environment metadata in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md):
+
+| Metric | TraceCask (measured) | Self-hosted Langfuse (documented requirements) |
+|---|---:|---|
+| Deployment | 1 binary, 0 containers | 7 Docker containers |
+| Binary / install size | **7.49 MB** | Multi-GB container images |
+| Cold start to HTTP 200 `/api/health` | **2.67 ms** median (4.56 ms p95) | Container stack startup |
+| Idle RSS | **6.28 MB** | 16 GiB RAM minimum |
+| Active RSS at 1,000 traces | **21.89 MB** | 16 GiB RAM minimum |
+| Proxy added latency (median / p99) | **46.73 ms / 54.12 ms** | — |
+| SSE TTFT added latency (median / p99) | **1.81 ms / 28.13 ms** | — |
+| `/api/stats` at 10,000 traces (p50 / p95) | **11.15 ms / 16.15 ms** | — |
+| Filtered `/api/traces` at 10,000 traces (p50 / p95) | **6.62 ms / 7.14 ms** | — |
+| Fuzzy search at 10,000 traces (p50 / p95) | **9.25 ms / 9.53 ms** | — |
+
+Langfuse figures are documented vendor minimums (7 containers, 16 GiB RAM minimum), not re-measured here. Reproduce TraceCask's numbers with `python3 benchmarks/bench.py`.
 
 ## Why TraceCask?
+
 - **10-Second Drop-In Setup:** Point `OPENAI_BASE_URL` or `ANTHROPIC_BASE_URL` at `http://127.0.0.1:4318` — zero SDK instrumentation, works with Claude Code, Cursor, Codex, OpenAI, Anthropic, xAI, Gemini, and Ollama.
 - **Exact Decimal Cost Accounting:** Uses Blood's `pkg/decimal` for penny-exact USD tracking across input, output, and cached tokens, with micro-USD integer aggregation in SQLite.
 - **Live Spend Kill-Switch:** Set a daily USD cap; TraceCask blocks runaway agent loops locally with HTTP 429 before they drain your API credit, and records the blocked request.
-- **100% Local-First Privacy:** Prompts, source code, and tool calls never leave `127.0.0.1`. `Authorization`, `x-api-key`, `Cookie`, and common API-key patterns are redacted before SQLite writes.
+- **100% Local-First Privacy:** Prompts, source code, and tool calls never leave `127.0.0.1`. `Authorization`, `x-api-key`, `Cookie`, and common API-key patterns are redacted before SQLite writes and preserved as redacted in every export.
 - **Embedded Web Studio:** Sleek dark/light dashboard served directly from the binary — zero Node, zero Docker, zero external CDN. Live SSE trace tail, trace inspector, model cost chart, budget control, and copy-paste quick-connect snippets.
+- **CLI Export & Live Tail:** `tracecask export` writes JSONL or RFC 4180 CSV with exact decimal USD costs; `tracecask tail` follows live traces from the HTTP API or directly from SQLite with `--count N` for scripts.
 - **Side-by-Side Diff & 1-Click Replay:** Diff any two traces (prompt + response hunks with exact decimal cost/latency/token deltas) and replay a request against another model/provider/temperature with linked `parent_trace_id` — still behind the budget kill-switch and redactor.
 - **Local Agent Session Importers:** `tracecask import claude-code` and `tracecask import codex` scan `~/.claude/projects` / `~/.codex/sessions` JSONL transcripts, redact secrets, compute exact decimal costs, and import idempotently.
 - **Scored Fuzzy Search:** `GET /api/traces?q=...&fuzzy=1` ranks matches across model, provider, session, prompt, response, and tool-call names with matched snippet previews; Web Studio supports `/`, `j`/`k`, `r`, `d`, and `Esc` keyboard navigation.
@@ -17,41 +81,114 @@ Self-hosting Langfuse requires **7 Docker containers and 16 GiB RAM** minimum. *
 - **Built-in MCP Server:** `tracecask mcp [--db PATH]` speaks MCP JSON-RPC 2.0 over stdio with zero stdout noise, exposing `get_spend_summary`, `search_traces`, `inspect_trace`, `get_slowest_calls`, and `set_budget_cap` to agents.
 - **Multi-Step Agent Waterfall Studio:** grouped parent/child span timelines by OTLP trace id or `parent_trace_id` lineage, served by `/api/waterfalls` and a pure inline HTML/CSS/SVG Gantt tab with clickable spans, TTFT markers, model badges, and exact per-span USD costs.
 
-## Run
+## CLI Reference
+
+| Command | Description |
+|---|---|
+| `tracecask up [--host ADDR] [--port PORT] [--db PATH] [--daily-budget-usd AMOUNT] [--openai-upstream URL] [--anthropic-upstream URL]` | Start the reverse proxy, OTLP receiver, and Web Studio |
+| `tracecask stats [--db PATH] [--json]` | Spend, token, latency, and model/provider totals |
+| `tracecask tail [--url URL] [--db PATH] [--count N]` | Follow new traces as compact lines (timestamp, provider/model, status, TTFT, latency, tokens, exact USD cost). Uses the HTTP API by default (`--url http://127.0.0.1:4318`) or polls SQLite with `--db`. `--count N` exits after N traces. |
+| `tracecask export [--db PATH] [--format jsonl\|csv] [--provider P] [--model M] [--source S] [--limit N] [--out FILE]` | Export redacted traces with exact decimal costs. JSONL writes one trace object per line; CSV writes an RFC 4180 header and rows with quoted escaping. Defaults: `--format jsonl`, `--limit 1000`, stdout. |
+| `tracecask import claude-code\|codex [--path DIR] [--db PATH] [--dry-run] [--json]` | Import local agent JSONL sessions idempotently |
+| `tracecask mcp [--db PATH]` | Built-in MCP server over stdio |
+| `tracecask version`, `tracecask --help` | Version and usage |
+
+`up` flags also read `TRACECASK_OPENAI_UPSTREAM` / `TRACECASK_ANTHROPIC_UPSTREAM`, or a per-request `X-TraceCask-Upstream` header (never forwarded upstream).
+
+## Quick Connect
+
+Replace `http://127.0.0.1:4318` with your `--host`/`--port` if customized. All snippets are also available in Web Studio's **Quick Connect** tab with live copy buttons.
+
+### Claude Code
 
 ```sh
-# Build the native binary (Blood 0.0.26)
-blood build tracecask.main --opt 3 -o ./tracecask
-
-# Start the proxy + embedded Web Studio
-./tracecask up --port 4318 --db ~/.tracecask/traces.db --daily-budget-usd 10.00
-
-# Point clients at it
-export OPENAI_BASE_URL="http://127.0.0.1:4318/v1"
 export ANTHROPIC_BASE_URL="http://127.0.0.1:4318"
-
-# Built-in MCP server over stdio (for Claude Code / Cursor / Codex)
-claude mcp add tracecask -- tracecask mcp
-./tracecask mcp --db ~/.tracecask/traces.db
-
-# Point an OpenTelemetry exporter at the local OTLP/HTTP receiver
-export OTEL_EXPORTER_OTLP_TRACES_ENDPOINT="http://127.0.0.1:4318/v1/traces"
-
-# Totals from the CLI
-./tracecask stats
-./tracecask stats --json
-./tracecask version
-./tracecask --help
-
-# Import local AI coding-agent session logs (idempotent, redacted)
-./tracecask import claude-code --path ~/.claude/projects --db ~/.tracecask/traces.db --json
-./tracecask import codex --path ~/.codex/sessions --db ~/.tracecask/traces.db --dry-run
+export ANTHROPIC_API_KEY="sk-ant-your-key"
+claude
 ```
 
-`up` flags: `--host`, `--port`, `--db`, `--daily-budget-usd`, `--openai-upstream`, `--anthropic-upstream`.
-Upstreams can also be overridden with `TRACECASK_OPENAI_UPSTREAM` / `TRACECASK_ANTHROPIC_UPSTREAM` or the per-request `X-TraceCask-Upstream` header (never forwarded upstream).
+### Cursor
 
-## Proxy routes
+Set in Cursor → Settings → Models:
+
+```text
+OpenAI Base URL: http://127.0.0.1:4318/v1
+API Key:         your-openai-key (stored locally)
+```
+
+### Codex
+
+```sh
+export OPENAI_BASE_URL="http://127.0.0.1:4318/v1"
+export OPENAI_API_KEY="sk-your-key"
+codex
+```
+
+### OpenAI SDK
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:4318/v1", api_key="sk-your-key")
+client.chat.completions.create(
+    model="gpt-4o-mini",
+    messages=[{"role": "user", "content": "hello"}],
+)
+```
+
+### Anthropic SDK
+
+```python
+from anthropic import Anthropic
+
+client = Anthropic(base_url="http://127.0.0.1:4318", api_key="sk-ant-your-key")
+client.messages.create(
+    model="claude-sonnet-4-5",
+    max_tokens=256,
+    messages=[{"role": "user", "content": "hello"}],
+)
+```
+
+### xAI and Gemini (OpenAI-compatible)
+
+```sh
+export OPENAI_BASE_URL="http://127.0.0.1:4318/v1"
+export OPENAI_API_KEY="xai-your-key"   # or your Gemini key
+curl http://127.0.0.1:4318/v1/chat/completions \
+  -H "Authorization: Bearer $OPENAI_API_KEY" -H "Content-Type: application/json" \
+  -d '{"model":"grok-4","messages":[{"role":"user","content":"hi"}]}'
+```
+
+### Ollama (local, $0)
+
+```sh
+tracecask up --openai-upstream http://127.0.0.1:11434
+export OPENAI_BASE_URL="http://127.0.0.1:4318/v1"
+export OPENAI_API_KEY="ollama"
+curl http://127.0.0.1:4318/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"ollama/llama3.3","messages":[{"role":"user","content":"hi"}]}'
+```
+
+### OTLP / OpenTelemetry
+
+```sh
+export OTEL_EXPORTER_OTLP_TRACES_ENDPOINT="http://127.0.0.1:4318/v1/traces"
+# alias: http://127.0.0.1:4318/otlp/v1/traces
+curl -X POST http://127.0.0.1:4318/v1/traces \
+  -H "Content-Type: application/json" \
+  -d @otlp-trace.json
+```
+
+### MCP Server (Claude Code / Cursor / Codex)
+
+```sh
+claude mcp add tracecask -- tracecask mcp
+# custom database:
+claude mcp add tracecask -- tracecask mcp --db ~/.tracecask/traces.db
+```
+
+## Proxy Routes
 
 | Route | Upstream |
 |---|---|
@@ -62,7 +199,7 @@ Upstreams can also be overridden with `TRACECASK_OPENAI_UPSTREAM` / `TRACECASK_A
 
 JSON responses and SSE streams are passed through verbatim. Streaming usage is assembled from the final OpenAI `usage` chunk or Anthropic `message_start`/`message_delta` events; TTFT and total latency are measured from the live stream.
 
-## JSON API (Web Studio backend)
+## HTTP API (Web Studio Backend)
 
 | Method | Path | Description |
 |---|---|---|
@@ -93,14 +230,23 @@ blood test
 blood lint
 blood build tracecask.main --opt 3 -o ./tracecask
 python3 tests/e2e.py
+python3 benchmarks/bench.py
+sh scripts/package-release.sh
 ```
 
-`tests/e2e.py` spins up a local mock OpenAI/Anthropic upstream, starts the compiled binary on ephemeral ports, and asserts verbatim JSON + SSE passthrough, exact decimal costs and micro-USD totals, secret redaction in SQLite and API output, the 429 budget kill-switch, the Web Studio HTML, live `/api/events` delivery, binary size, and idle RSS. It also verifies Milestone 2 end to end: replay against the mock upstream with model/prompt overrides and `parent_trace_id` linking, replay blocking with HTTP 429 when the budget is exceeded, exact diff hunks and cost/latency deltas via `/api/diff`, idempotent/redacted/exact-cost imports from `tests/fixtures/` for both `claude-code` and `codex`, and ranked fuzzy search with snippets via `/api/traces?q=...&fuzzy=1`. Set `TRACECASK_BIN` to test a binary at another path.
+`tests/e2e.py` spins up a local mock OpenAI/Anthropic upstream and the compiled binary on ephemeral ports. It asserts Milestone 1–4 end to end: verbatim JSON + SSE passthrough, exact decimal costs and micro-USD totals, secret redaction in SQLite and API output, the 429 budget kill-switch, the Web Studio HTML, live `/api/events` delivery, replay/diff/importers/fuzzy search, OTLP multi-span ingest, waterfall hierarchy and costs, all five MCP tools over stdio, redacted JSONL/CSV export with exact costs and filters, live `tail --db` and `tail --url` with `--count`, `scripts/package-release.sh` tarball + `SHA256SUMS.txt`, and `install.sh` SHA-256 verification (including rejecting tampered checksums) against a local HTTP server. Set `TRACECASK_BIN` to test a binary at another path.
 
 SQLite schema upgrades are additive and automatic: opening an older database adds the Milestone 2 (`parent_trace_id`, `source`, `external_id`) and Milestone 3 (`otel_trace_id`, `span_id`, `parent_span_id`, `span_name`, `span_kind`, `start_ms`, `end_ms`) columns without touching existing rows.
 
-The E2E suite also verifies Milestone 3: multi-span OTLP/HTTP JSON ingest with GenAI and OpenInference attributes, exact decimal costs, secret redaction in SQLite and API responses, 200 `partialSuccess` and 400 malformed JSON handling, waterfall list/detail hierarchy with accurate depths, offsets, durations and costs, spawning `./tracecask mcp --db <db>` over stdio and exercising all five tools with zero stdout pollution and no secret leaks, and the Waterfall tab plus OTLP/MCP Quick Connect snippets with zero external CDN dependencies.
+## Release Packaging
+
+- `scripts/package-release.sh` builds with `--opt 3`, writes `dist/tracecask-<version>-linux-x86_64.tar.gz` and `dist/SHA256SUMS.txt`, and verifies the checksum.
+- `install.sh` / `install.ps1` install verified release binaries on Linux, macOS, and Windows.
+- `Formula/tracecask.rb` is the Homebrew formula template.
+- `.github/workflows/ci.yml` and `.github/workflows/release.yml` run the full gate suite on Blood `0.0.26` and publish tagged releases with `SHA256SUMS.txt`.
 
 ## Documentation
+
+- [Measured Benchmarks & Methodology](docs/BENCHMARKS.md)
 - [Three-Gate & 100-Point Evaluation](docs/EVALUATION.md)
 - [Product & Architecture Specification](docs/SPEC.md)

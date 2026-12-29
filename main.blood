@@ -9,11 +9,16 @@ priv fn err_out(s: str) needs { std.sys.Stdio } {
 }
 
 pub fn usage_text() -> str {
-    let s: str = std.text.with_capacity(1200u64)
+    let s: str = std.text.with_capacity(2200u64)
     s.push("TraceCask ${VERSION} — the zero-Docker local LLM trace studio\n\n")
     s.push("USAGE:\n")
     s.push("  tracecask up [options]               Start the proxy + Web Studio\n")
     s.push("  tracecask stats [--db PATH] [--json] Print spend and token totals\n")
+    s.push("  tracecask tail [--url URL] [--db PATH] [--count N]\n")
+    s.push("                                       Follow live traces in the terminal\n")
+    s.push("  tracecask export [--db PATH] [--format jsonl|csv] [--provider P] [--model M]\n")
+    s.push("                   [--source S] [--limit N] [--out FILE]\n")
+    s.push("                                       Export redacted traces with exact costs\n")
     s.push("  tracecask import claude-code|codex [--path DIR] [--db PATH] [--dry-run] [--json]\n")
     s.push("                                       Import local agent JSONL sessions\n")
     s.push("  tracecask mcp [--db PATH]            Run the built-in MCP server over stdio\n")
@@ -26,6 +31,14 @@ pub fn usage_text() -> str {
     s.push("  --daily-budget-usd AMOUNT    Enable the daily USD hard guardrail\n")
     s.push("  --openai-upstream URL        Default https://api.openai.com\n")
     s.push("  --anthropic-upstream URL     Default https://api.anthropic.com\n\n")
+    s.push("TAIL / EXPORT OPTIONS:\n")
+    s.push("  --url URL                    TraceCask server for tail (default http://127.0.0.1:4318)\n")
+    s.push("  --db PATH                    SQLite path (tail --db polls SQLite directly)\n")
+    s.push("  --count N                    Exit after printing N traces (tail)\n")
+    s.push("  --format jsonl|csv           Export format (default jsonl)\n")
+    s.push("  --provider / --model / --source   Export filters\n")
+    s.push("  --limit N                    Maximum traces to export (default 1000)\n")
+    s.push("  --out FILE                   Write export output to FILE instead of stdout\n\n")
     s.push("ENVIRONMENT:\n")
     s.push("  TRACECASK_OPENAI_UPSTREAM    Override the OpenAI-compatible upstream\n")
     s.push("  TRACECASK_ANTHROPIC_UPSTREAM Override the Anthropic upstream\n")
@@ -271,6 +284,223 @@ priv fn run_import(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std
     if summary.ok { 0u8 } else { 1u8 }
 }
 
+priv fn run_export(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let opts: ExportArgs = parse_export_args(args, default_db_path())
+    if !opts.ok {
+        err_out("tracecask: export: ${opts.error}")
+        return 2u8
+    }
+    let db = match (try open_db(opts.db_path)) {
+        .Ok(d) => d,
+        .Err(_) => {
+            err_out("tracecask: could not open database at ${opts.db_path}")
+            return 1u8
+        }
+    }
+    let lines: Vec<str> = []
+    if opts.format == "csv" {
+        lines.push(CSV_HEADER.clone())
+    }
+    let offset: u64 = 0u64
+    let remaining: u64 = opts.limit
+    let done: bool = false
+    while !done && remaining > 0u64 {
+        let want: u64 = std.num.min<u64>(remaining, 1000u64)
+        let filter: QueryFilter = QueryFilter {
+            limit: want,
+            offset: offset,
+            q: "",
+            provider: opts.provider.clone(),
+            model: opts.model.clone(),
+            source: opts.source.clone(),
+        }
+        let traces: Vec<Trace> = match (try list_traces(mut db, filter)) {
+            .Ok(v) => v,
+            .Err(_) => {
+                close_db(move db)
+                err_out("tracecask: could not read traces")
+                return 1u8
+            }
+        }
+        if traces.len() == 0u64 {
+            done = true
+        } else {
+            for i in 0..traces.len() {
+                if opts.format == "csv" {
+                    lines.push(export_csv_row(traces[i]))
+                } else {
+                    lines.push(export_jsonl_line(traces[i]))
+                }
+            }
+            offset += traces.len()
+            remaining -= traces.len()
+            if traces.len() < want {
+                done = true
+            }
+        }
+    }
+    close_db(move db)
+    let content: str = if lines.len() == 0u64 {
+        ""
+    } else {
+        "${std.text.join(lines, "\n")}\n"
+    }
+    if opts.out_path.len() > 0 {
+        match (try std.sys.write_text(opts.out_path, content)) {
+            .Ok(_) => (),
+            .Err(_) => {
+                err_out("tracecask: could not write ${opts.out_path}")
+                return 1u8
+            }
+        }
+    } else {
+        out(content)
+    }
+    0u8
+}
+
+priv fn max_trace_id(traces: Vec<Trace>) -> i64 {
+    let m: i64 = 0i64
+    for t in traces {
+        if t.id > m {
+            m = t.id
+        }
+    }
+    m
+}
+
+priv fn tail_from_db(db_path: str, max_count: u64) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let db = match (try open_db(db_path)) {
+        .Ok(d) => d,
+        .Err(_) => {
+            err_out("tracecask: could not open database at ${db_path}")
+            return 1u8
+        }
+    }
+    defer { close_db(move db) }
+    let initial: Vec<Trace> = match (try list_traces(mut db, QueryFilter { limit: 1000u64, offset: 0u64, q: "", provider: "", model: "", source: "" })) {
+        .Ok(v) => v,
+        .Err(_) => {
+            err_out("tracecask: could not read traces")
+            return 1u8
+        }
+    }
+    let seen: i64 = max_trace_id(initial)
+    let printed: u64 = 0u64
+    while true {
+        let traces: Vec<Trace> = match (try list_traces(mut db, QueryFilter { limit: 1000u64, offset: 0u64, q: "", provider: "", model: "", source: "" })) {
+            .Ok(v) => v,
+            .Err(_) => {
+                err_out("tracecask: could not read traces")
+                return 1u8
+            }
+        }
+        let idx: u64 = traces.len()
+        while idx > 0u64 {
+            idx -= 1u64
+            if traces[idx].id > seen {
+                seen = traces[idx].id
+                out("${format_tail_line(traces[idx])}\n")
+                printed += 1u64
+                if max_count > 0u64 && printed >= max_count {
+                    return 0u8
+                }
+            }
+        }
+        std.time.sleep(std.time.millis(100i64))
+    }
+    0u8
+}
+
+priv fn http_base(url: str) -> str {
+    let cut: u64 = url.len()
+    while cut > 0u64 && url.byte(cut - 1u64) == 47u8 {
+        cut -= 1u64
+    }
+    url[0..cut].clone()
+}
+
+priv fn poll_http_traces(url: str) -> Vec<Trace> needs { http.Client } {
+    let endpoint: str = "${http_base(url)}/api/traces?limit=1000"
+    let traces: Vec<Trace> = []
+    let req: http.ClientRequest = http.ClientRequest.get(endpoint).with_timeout(http.ClientTimeout { total_ms: 5_000u64 })
+    let res: Result<http.ClientResponse, http.ClientError> = try http.Client.execute(req)
+    match res {
+        .Ok(resp) => {
+            let body: str = std.text.from_utf8_lossy(resp.body.view_of())
+            match jx_parse(body) {
+                .Some(root) => {
+                    match jx_get(root, "traces") {
+                        .Some(v) => {
+                            match v {
+                                .List { items } => {
+                                    for i in 0..items.len() {
+                                        let item: std.json.Value = items.get(i).clone()
+                                        let js: str = std.json.encode(item)
+                                        match (try std.json.decode<Trace>(js)) {
+                                            .Ok(t) => traces.push(t),
+                                            .Err(_) => (),
+                                        }
+                                    }
+                                }
+                                _ => (),
+                            }
+                        }
+                        .None => (),
+                    }
+                }
+                .None => (),
+            }
+        }
+        .Err(_) => (),
+    }
+    traces
+}
+
+priv fn tail_from_http(url: str, max_count: u64) -> u8 needs { http.Client, std.sys.Stdio, std.sys.Clock } {
+    let initial: Vec<Trace> = poll_http_traces(url)
+    let seen: i64 = max_trace_id(initial)
+    let printed: u64 = 0u64
+    while true {
+        let traces: Vec<Trace> = poll_http_traces(url)
+        let idx: u64 = traces.len()
+        while idx > 0u64 {
+            idx -= 1u64
+            if traces[idx].id > seen {
+                seen = traces[idx].id
+                out("${format_tail_line(traces[idx])}\n")
+                printed += 1u64
+                if max_count > 0u64 && printed >= max_count {
+                    return 0u8
+                }
+            }
+        }
+        std.time.sleep(std.time.millis(200i64))
+    }
+    0u8
+}
+
+priv fn run_tail(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let opts: TailArgs = parse_tail_args(args, default_db_path(), "http://127.0.0.1:4318")
+    if !opts.ok {
+        err_out("tracecask: tail: ${opts.error}")
+        return 2u8
+    }
+    if opts.has_db {
+        return tail_from_db(opts.db_path, opts.count)
+    }
+    run_tail_http(opts.url, opts.count)
+}
+
+priv fn run_tail_http(url: str, max_count: u64) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    provide {
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        tail_from_http(url, max_count)
+    }
+}
+
 priv fn cli_main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
     let args: Vec<str> = std.os.args()
     let cmd: str = if args.len() > 0u64 { args[0].clone() } else { "" }
@@ -306,6 +536,12 @@ priv fn cli_main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys
             }
         }
         return print_stats(db_path, as_json)
+    }
+    if cmd == "export" {
+        return run_export(args)
+    }
+    if cmd == "tail" {
+        return run_tail(args)
     }
     if cmd == "import" {
         return run_import(args)
@@ -348,4 +584,8 @@ test "usage mentions commands" {
     let u = usage_text()
     assert u.contains("tracecask up")
     assert u.contains("tracecask stats")
+    assert u.contains("tracecask export")
+    assert u.contains("tracecask tail")
+    assert u.contains("--format jsonl|csv")
+    assert u.contains("--count N")
 }

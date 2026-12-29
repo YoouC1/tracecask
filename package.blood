@@ -1,6 +1,6 @@
 Package {
     name: "tracecask"
-    version: "0.1.0"
+    version: "0.4.0"
     entry: "tracecask.main"
     toolchain: "0.0.26"
     deps: [

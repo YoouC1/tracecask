@@ -1,0 +1,261 @@
+namespace tracecask
+
+/// CLI options for `tracecask export`.
+pub struct ExportArgs {
+    pub ok: bool = true,
+    pub error: str = "",
+    pub db_path: str = "",
+    pub format: str = "jsonl",
+    pub provider: str = "",
+    pub model: str = "",
+    pub source: str = "",
+    pub limit: u64 = 1000u64,
+    pub out_path: str = "",
+}
+
+/// CLI options for `tracecask tail`.
+pub struct TailArgs {
+    pub ok: bool = true,
+    pub error: str = "",
+    pub db_path: str = "",
+    pub url: str = "http://127.0.0.1:4318",
+    pub has_db: bool = false,
+    pub count: u64 = 0u64,
+}
+
+pub const CSV_HEADER: str = "id,created_at_ms,provider,model,endpoint,method,status_code,is_stream,ttft_ms,latency_ms,input_tokens,output_tokens,cached_tokens,cost_micro_usd,cost_usd,session_id,source,parent_trace_id,otel_trace_id,span_id,span_name,error_message,request_body,response_body"
+
+priv fn split_option(s: str) -> (str, str) {
+    let n: u64 = s.len()
+    let i: u64 = 0
+    while i < n {
+        if s.byte(i) == 61u8 {
+            return (s[0..i].clone(), s[i + 1u64..n].clone())
+        }
+        i += 1
+    }
+    (s.clone(), "")
+}
+
+/// Parses `tracecask export` arguments (full argv, including `export` at index 0).
+pub fn parse_export_args(args: Vec<str>, default_db: str) -> ExportArgs {
+    let out: ExportArgs = ExportArgs { db_path: default_db.clone() }
+    let i: u64 = 1u64
+    while i < args.len() {
+        let (key, inline_val) = split_option(args[i])
+        let has_inline: bool = inline_val.len() > 0
+        let val: str = if has_inline { inline_val } else if i + 1u64 < args.len() { args[i + 1u64].clone() } else { "" }
+        if key == "--db" {
+            if val.len() > 0 { out.db_path = val.clone() }
+            if has_inline { i += 1u64 } else { i += 2u64 }
+        } else if key == "--format" {
+            if val == "jsonl" || val == "csv" {
+                out.format = val.clone()
+            } else {
+                out.ok = false
+                out.error = "--format must be 'jsonl' or 'csv'"
+                return out
+            }
+            if has_inline { i += 1u64 } else { i += 2u64 }
+        } else if key == "--provider" {
+            out.provider = val.clone()
+            if has_inline { i += 1u64 } else { i += 2u64 }
+        } else if key == "--model" {
+            out.model = val.clone()
+            if has_inline { i += 1u64 } else { i += 2u64 }
+        } else if key == "--source" {
+            out.source = val.clone()
+            if has_inline { i += 1u64 } else { i += 2u64 }
+        } else if key == "--limit" {
+            let parsed: Option<u64> = try std.num.parse_u64(val)
+            match parsed {
+                .Some(n) => {
+                    if n == 0u64 {
+                        out.ok = false
+                        out.error = "--limit must be greater than zero"
+                        return out
+                    }
+                    out.limit = n
+                }
+                .None => {
+                    out.ok = false
+                    out.error = "--limit expects an unsigned integer"
+                    return out
+                }
+            }
+            if has_inline { i += 1u64 } else { i += 2u64 }
+        } else if key == "--out" {
+            out.out_path = val.clone()
+            if has_inline { i += 1u64 } else { i += 2u64 }
+        } else if key == "--help" || key == "-h" {
+            i += 1u64
+        } else {
+            out.ok = false
+            out.error = "unknown option '${key}'"
+            return out
+        }
+    }
+    out
+}
+
+/// Parses `tracecask tail` arguments (full argv, including `tail` at index 0).
+pub fn parse_tail_args(args: Vec<str>, default_db: str, default_url: str) -> TailArgs {
+    let out: TailArgs = TailArgs { db_path: default_db.clone(), url: default_url.clone() }
+    let i: u64 = 1u64
+    while i < args.len() {
+        let (key, inline_val) = split_option(args[i])
+        let has_inline: bool = inline_val.len() > 0
+        let val: str = if has_inline { inline_val } else if i + 1u64 < args.len() { args[i + 1u64].clone() } else { "" }
+        if key == "--db" {
+            if val.len() > 0 {
+                out.db_path = val.clone()
+                out.has_db = true
+            }
+            if has_inline { i += 1u64 } else { i += 2u64 }
+        } else if key == "--url" {
+            if val.len() > 0 { out.url = val.clone() }
+            if has_inline { i += 1u64 } else { i += 2u64 }
+        } else if key == "--count" {
+            let parsed: Option<u64> = try std.num.parse_u64(val)
+            match parsed {
+                .Some(n) => out.count = n,
+                .None => {
+                    out.ok = false
+                    out.error = "--count expects an unsigned integer"
+                    return out
+                }
+            }
+            if has_inline { i += 1u64 } else { i += 2u64 }
+        } else if key == "--help" || key == "-h" {
+            i += 1u64
+        } else {
+            out.ok = false
+            out.error = "unknown option '${key}'"
+            return out
+        }
+    }
+    out
+}
+
+/// RFC 4180 escaping: quote fields containing commas, quotes, or newlines.
+pub fn csv_escape(s: str) -> str {
+    if s.contains(",") || s.contains("\"") || s.contains("\n") || s.contains("\r") {
+        let escaped: str = s.replace("\"", "\"\"")
+        return "\"${escaped}\""
+    }
+    s.clone()
+}
+
+/// Returns a copy of the trace with secret patterns scrubbed from every text field.
+pub fn sanitized_trace(t: Trace) -> Trace {
+    Trace {
+        id: t.id,
+        created_at_ms: t.created_at_ms,
+        provider: t.provider.clone(),
+        model: t.model.clone(),
+        endpoint: t.endpoint.clone(),
+        method: t.method.clone(),
+        status_code: t.status_code,
+        is_stream: t.is_stream,
+        ttft_ms: t.ttft_ms,
+        latency_ms: t.latency_ms,
+        input_tokens: t.input_tokens,
+        output_tokens: t.output_tokens,
+        cached_tokens: t.cached_tokens,
+        cost_micro_usd: t.cost_micro_usd,
+        cost_usd: t.cost_usd.clone(),
+        session_id: t.session_id.clone(),
+        request_headers_json: redact_secrets(t.request_headers_json),
+        request_body: redact_secrets(t.request_body),
+        response_headers_json: redact_secrets(t.response_headers_json),
+        response_body: redact_secrets(t.response_body),
+        error_message: redact_secrets(t.error_message),
+        parent_trace_id: t.parent_trace_id,
+        source: t.source.clone(),
+        external_id: t.external_id.clone(),
+        otel_trace_id: t.otel_trace_id.clone(),
+        span_id: t.span_id.clone(),
+        parent_span_id: t.parent_span_id.clone(),
+        span_name: t.span_name.clone(),
+        span_kind: t.span_kind.clone(),
+        start_ms: t.start_ms,
+        end_ms: t.end_ms,
+    }
+}
+
+/// One JSONL export line (compact JSON, secrets redacted).
+pub fn export_jsonl_line(t: Trace) -> str {
+    let clean: Trace = sanitized_trace(t)
+    std.json.encode(clean)
+}
+
+/// One CSV export row (header order matches [`CSV_HEADER`]).
+pub fn export_csv_row(t: Trace) -> str {
+    let clean: Trace = sanitized_trace(t)
+    let fields: Vec<str> = [
+        "${clean.id}",
+        "${clean.created_at_ms}",
+        clean.provider.clone(),
+        clean.model.clone(),
+        clean.endpoint.clone(),
+        clean.method.clone(),
+        "${clean.status_code}",
+        if clean.is_stream { "true" } else { "false" },
+        "${clean.ttft_ms}",
+        "${clean.latency_ms}",
+        "${clean.input_tokens}",
+        "${clean.output_tokens}",
+        "${clean.cached_tokens}",
+        "${clean.cost_micro_usd}",
+        clean.cost_usd.clone(),
+        clean.session_id.clone(),
+        clean.source.clone(),
+        "${clean.parent_trace_id}",
+        clean.otel_trace_id.clone(),
+        clean.span_id.clone(),
+        clean.span_name.clone(),
+        clean.error_message.clone(),
+        clean.request_body.clone(),
+        clean.response_body.clone(),
+    ]
+    let out: str = std.text.with_capacity(256u64)
+    let i: u64 = 0
+    while i < fields.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push(csv_escape(fields[i]))
+        i += 1
+    }
+    out
+}
+
+priv fn pad2(n: u64) -> str {
+    if n < 10u64 { "0${n}" } else { "${n}" }
+}
+
+/// Compact single-line rendering for `tracecask tail`.
+pub fn format_tail_line(t: Trace) -> str {
+    let day_s: i64 = std.i64.div_floor(t.created_at_ms, 1000i64) % 86_400i64
+    let total: u64 = std.num.clamp(day_s, 0i64, 86_399i64).to_u64()
+    let hh: u64 = total / 3600u64
+    let mm: u64 = (total % 3600u64) / 60u64
+    let ss: u64 = total % 60u64
+    let s: str = std.text.with_capacity(160u64)
+    s.push("${pad2(hh)}:${pad2(mm)}:${pad2(ss)} ${t.provider}/${t.model} status=${t.status_code}")
+    s.push(" ttft=${t.ttft_ms}ms latency=${t.latency_ms}ms tokens=${t.input_tokens}/${t.output_tokens}")
+    s.push(" cost=$$${t.cost_usd}")
+    if t.is_stream {
+        s.push(" stream")
+    }
+    if t.source.len() > 0 {
+        s.push(" source=${t.source}")
+    }
+    if t.span_name.len() > 0 {
+        s.push(" span=${t.span_name}")
+    }
+    if t.error_message.len() > 0 {
+        s.push(" error=${redact_secrets(t.error_message)}")
+    }
+    s.clone()
+}

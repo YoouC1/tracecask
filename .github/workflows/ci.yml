@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify (Blood 0.0.26)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood 0.0.26
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" toolchain install 0.0.26
+
+      - name: Typecheck
+        run: blood check
+
+      - name: Lint
+        run: blood lint
+
+      - name: Unit tests
+        run: blood test
+
+      - name: Build release binary
+        run: blood build tracecask.main --opt 3 -o ./tracecask
+
+      - name: End-to-end tests
+        run: python3 tests/e2e.py
+
+      - name: Benchmarks
+        run: python3 benchmarks/bench.py --json

@@ -8,6 +8,9 @@ Usage:
 
 from __future__ import annotations
 
+import csv
+import functools
+import hashlib
 import http.client
 import json
 import os
@@ -21,7 +24,7 @@ import sys
 import tempfile
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BINARY = pathlib.Path(os.environ.get("TRACECASK_BIN", ROOT / "tracecask"))
@@ -845,6 +848,172 @@ def main() -> int:
         check("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT" in home_text2 and "/v1/traces" in home_text2, "Quick Connect includes the OTLP endpoint snippet")
         check("claude mcp add tracecask -- tracecask mcp" in home_text2, "Quick Connect includes the MCP setup snippet")
         check("script src=\"http" not in home_text2 and "href=\"http" not in home_text2, "Waterfall Studio keeps zero external CDN dependencies")
+
+        # ===== Milestone 4: export, tail, packaging, installers =====
+        exp = subprocess.run(
+            [str(BINARY), "export", "--db", str(db_path), "--format", "jsonl"],
+            capture_output=True, text=True, cwd=str(ROOT), timeout=30,
+        )
+        check(exp.returncode == 0, f"tracecask export --format jsonl exits 0 ({exp.stderr.strip()})")
+        exp_lines = [ln for ln in exp.stdout.splitlines() if ln.strip()]
+        check(len(exp_lines) >= 13, "export jsonl emits one line per stored trace")
+        exp_objs = [json.loads(ln) for ln in exp_lines]
+        check(all("cost_usd" in o and "request_body" in o and "provider" in o for o in exp_objs), "export jsonl lines are full trace objects")
+        exp_gpt4o = next((o for o in exp_objs if o["model"] == "gpt-4o" and o["provider"] == "openai"), None)
+        check(exp_gpt4o is not None and exp_gpt4o["cost_usd"] == "0.007250" and exp_gpt4o["cost_micro_usd"] == 7250, "export jsonl keeps exact decimal costs")
+        check("[REDACTED]" in exp_gpt4o["request_body"], "export jsonl preserves redacted payloads")
+        for secret in (SECRET, ANTHROPIC_SECRET, otlp_secret, "[redacted]"):
+            check(secret not in exp.stdout, f"export jsonl never exposes secrets ({secret[:8]}…)")
+
+        exp_filter = subprocess.run(
+            [str(BINARY), "export", "--db", str(db_path), "--format", "jsonl", "--provider", "anthropic", "--limit", "2"],
+            capture_output=True, text=True, cwd=str(ROOT), timeout=30,
+        )
+        filter_objs = [json.loads(ln) for ln in exp_filter.stdout.splitlines() if ln.strip()]
+        check(exp_filter.returncode == 0 and len(filter_objs) == 2 and all(o["provider"] == "anthropic" for o in filter_objs), "export honors --provider and --limit filters")
+        exp_model = subprocess.run(
+            [str(BINARY), "export", "--db", str(db_path), "--model", "gpt-4o-mini", "--source", "otlp"],
+            capture_output=True, text=True, cwd=str(ROOT), timeout=30,
+        )
+        model_objs = [json.loads(ln) for ln in exp_model.stdout.splitlines() if ln.strip()]
+        check(exp_model.returncode == 0 and len(model_objs) >= 1 and all(o["model"] == "gpt-4o-mini" and o["source"] == "otlp" for o in model_objs), "export honors --model and --source filters")
+
+        exp_csv = subprocess.run(
+            [str(BINARY), "export", "--db", str(db_path), "--format", "csv"],
+            capture_output=True, text=True, cwd=str(ROOT), timeout=30,
+        )
+        check(exp_csv.returncode == 0, f"tracecask export --format csv exits 0 ({exp_csv.stderr.strip()})")
+        csv_rows = list(csv.reader(exp_csv.stdout.splitlines()))
+        expected_header = ["id", "created_at_ms", "provider", "model", "endpoint", "method", "status_code", "is_stream",
+                           "ttft_ms", "latency_ms", "input_tokens", "output_tokens", "cached_tokens", "cost_micro_usd",
+                           "cost_usd", "session_id", "source", "parent_trace_id", "otel_trace_id", "span_id",
+                           "span_name", "error_message", "request_body", "response_body"]
+        check(len(csv_rows) == len(exp_objs) + 1 and csv_rows[0] == expected_header, "export csv header and row count match the store")
+        cost_col = expected_header.index("cost_usd")
+        model_col = expected_header.index("model")
+        body_col = expected_header.index("request_body")
+        csv_gpt4o = next((r for r in csv_rows[1:] if r[model_col] == "gpt-4o" and r[cost_col] == "0.007250"), None)
+        check(csv_gpt4o is not None and csv_gpt4o[expected_header.index("cost_micro_usd")] == "7250", "export csv preserves exact decimal costs")
+        check("[REDACTED]" in csv_gpt4o[body_col], "export csv preserves redacted payloads")
+        check(all(len(r) == len(expected_header) for r in csv_rows[1:]), "export csv rows parse back to the exact column count")
+        for secret in (SECRET, ANTHROPIC_SECRET, otlp_secret, "[redacted]"):
+            check(secret not in exp_csv.stdout, f"export csv never exposes secrets ({secret[:8]}…)")
+        exp_csv_parse = next((r for r in csv_rows[1:] if r[model_col] == "gpt-4o"), None)
+        check('"' in exp_csv.stdout and "\n" in exp_csv.stdout.replace("\r", ""), "export csv quotes multi-line payload fields")
+
+        exp_out_path = tmpdir / "export-out.jsonl"
+        exp_out = subprocess.run(
+            [str(BINARY), "export", "--db", str(db_path), "--format", "jsonl", "--limit", "1", "--out", str(exp_out_path)],
+            capture_output=True, text=True, cwd=str(ROOT), timeout=30,
+        )
+        out_lines = [ln for ln in exp_out_path.read_text(encoding="utf-8").splitlines() if ln.strip()] if exp_out_path.exists() else []
+        check(exp_out.returncode == 0 and len(out_lines) == 1 and exp_out.stdout == "", "export --out writes to a file with --limit 1")
+
+        # tail --db live follow with deterministic exit
+        tail_db_proc = subprocess.Popen(
+            [str(BINARY), "tail", "--db", str(db_path), "--count", "1"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=str(ROOT),
+        )
+        time.sleep(0.5)
+        demo_status4, _, _ = http_request(port, "POST", "/api/demo-trace", b"{}", {"Content-Type": "application/json"})
+        check(demo_status4 == 201, "demo trace created for tail --db")
+        try:
+            tail_out, tail_err = tail_db_proc.communicate(timeout=8)
+        except subprocess.TimeoutExpired:
+            tail_db_proc.kill()
+            tail_out, tail_err = tail_db_proc.communicate()
+        tail_lines = [ln for ln in tail_out.splitlines() if ln.strip()]
+        check(tail_db_proc.returncode == 0, f"tracecask tail --db --count 1 exits 0 ({tail_err.strip()})")
+        check(len(tail_lines) == 1, "tail --db --count 1 prints exactly one live line")
+        check("demo/gpt-4o-mini" in tail_lines[0] and "status=200" in tail_lines[0] and "cost=$0." in tail_lines[0], "tail line shows provider/model status and exact USD cost")
+        check("ttft=" in tail_lines[0] and "latency=" in tail_lines[0] and "tokens=" in tail_lines[0], "tail line shows TTFT latency and tokens")
+
+        # tail --url live follow over HTTP polling with deterministic exit
+        tail_url_proc = subprocess.Popen(
+            [str(BINARY), "tail", "--url", f"http://127.0.0.1:{port}", "--count", "1"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=str(ROOT),
+        )
+        time.sleep(0.7)
+        demo_status4b, _, _ = http_request(port, "POST", "/api/demo-trace", b"{}", {"Content-Type": "application/json"})
+        check(demo_status4b == 201, "demo trace created for tail --url")
+        try:
+            tail_out2, tail_err2 = tail_url_proc.communicate(timeout=8)
+        except subprocess.TimeoutExpired:
+            tail_url_proc.kill()
+            tail_out2, tail_err2 = tail_url_proc.communicate()
+        tail_lines2 = [ln for ln in tail_out2.splitlines() if ln.strip()]
+        check(tail_url_proc.returncode == 0, f"tracecask tail --url --count 1 exits 0 ({tail_err2.strip()})")
+        check(len(tail_lines2) == 1 and "demo/gpt-4o-mini" in tail_lines2[0], "tail --url follows the HTTP API and prints the live trace")
+
+        # Packaging, checksums, and one-click installer against a local HTTP server
+        for script in ("install.sh", "scripts/package-release.sh"):
+            syn = subprocess.run(["sh", "-n", script], capture_output=True, text=True, cwd=str(ROOT))
+            check(syn.returncode == 0, f"sh -n {script} passes")
+
+        pkg = subprocess.run(["sh", "scripts/package-release.sh"], capture_output=True, text=True, cwd=str(ROOT), timeout=240)
+        check(pkg.returncode == 0, f"scripts/package-release.sh exits 0 ({pkg.stderr.strip()[-300:]})")
+        version = "0.4.0"
+        dist_dir = ROOT / "dist"
+        archive = dist_dir / f"tracecask-{version}-linux-x86_64.tar.gz"
+        sums_path = dist_dir / "SHA256SUMS.txt"
+        check(archive.exists() and sums_path.exists(), "package-release.sh produces the tarball and SHA256SUMS.txt")
+        sums_lines = [ln for ln in sums_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        sum_entry = next((ln for ln in sums_lines if ln.split()[1] == archive.name), None)
+        actual_sha = hashlib.sha256(archive.read_bytes()).hexdigest()
+        check(sum_entry is not None and sum_entry.split()[0] == actual_sha, "SHA256SUMS.txt matches the release tarball hash")
+        tar_listing = subprocess.run(["tar", "-tzf", str(archive)], capture_output=True, text=True).stdout.split()
+        check("tracecask" in tar_listing, "release tarball contains the tracecask binary")
+
+        class QuietHandler(SimpleHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+        dist_port = free_port()
+        handler = functools.partial(QuietHandler, directory=str(dist_dir))
+        dist_server = ThreadingHTTPServer(("127.0.0.1", dist_port), handler)
+        threading.Thread(target=dist_server.serve_forever, daemon=True).start()
+        tampered_port = free_port()
+        tampered_server = None
+        try:
+            install_env = dict(os.environ)
+            install_env["TRACECASK_RELEASE_BASE_URL"] = f"http://127.0.0.1:{dist_port}"
+            install_env["TRACECASK_INSTALL_DIR"] = str(tmpdir / "install-bin")
+            install_env["TRACECASK_VERSION"] = version
+            inst = subprocess.run(["sh", "install.sh"], capture_output=True, text=True, cwd=str(ROOT), env=install_env, timeout=90)
+            check(inst.returncode == 0, f"install.sh verifies SHA-256 and installs ({inst.stderr.strip()[-300:]})")
+            installed_bin = tmpdir / "install-bin" / "tracecask"
+            check(installed_bin.exists() and os.access(installed_bin, os.X_OK), "install.sh installs an executable tracecask binary")
+            inst_ver = subprocess.run([str(installed_bin), "version"], capture_output=True, text=True, timeout=15)
+            check(inst_ver.returncode == 0 and inst_ver.stdout.strip() == f"tracecask {version}", "installed binary passes tracecask version")
+            check("verified" in inst.stdout.lower() and actual_sha in inst.stdout, "install.sh reports the verified checksum")
+
+            tampered_dir = tmpdir / "tampered-dist"
+            shutil.copytree(dist_dir, tampered_dir)
+            tampered_sums = tampered_dir / "SHA256SUMS.txt"
+            rewritten = []
+            for ln in sums_lines:
+                parts = ln.split()
+                if len(parts) >= 2 and parts[1] == archive.name:
+                    rewritten.append("0" * 64 + "  " + archive.name)
+                else:
+                    rewritten.append(ln)
+            tampered_sums.write_text("\n".join(rewritten) + "\n", encoding="utf-8")
+            tampered_handler = functools.partial(QuietHandler, directory=str(tampered_dir))
+            tampered_server = ThreadingHTTPServer(("127.0.0.1", tampered_port), tampered_handler)
+            threading.Thread(target=tampered_server.serve_forever, daemon=True).start()
+            tampered_env = dict(install_env)
+            tampered_env["TRACECASK_RELEASE_BASE_URL"] = f"http://127.0.0.1:{tampered_port}"
+            tampered_env["TRACECASK_INSTALL_DIR"] = str(tmpdir / "tampered-install")
+            tampered = subprocess.run(["sh", "install.sh"], capture_output=True, text=True, cwd=str(ROOT), env=tampered_env, timeout=90)
+            check(tampered.returncode != 0, "install.sh rejects a tampered checksum with a non-zero exit")
+            check("mismatch" in (tampered.stderr + tampered.stdout).lower(), "install.sh reports the SHA-256 mismatch")
+            check(not (tmpdir / "tampered-install" / "tracecask").exists(), "tampered install leaves no binary behind")
+        finally:
+            dist_server.shutdown()
+            dist_server.server_close()
+            if tampered_server is not None:
+                tampered_server.shutdown()
+                tampered_server.server_close()
 
         # Idle footprint
         time.sleep(1.0)

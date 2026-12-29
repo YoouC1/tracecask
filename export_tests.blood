@@ -1,0 +1,147 @@
+namespace tracecask
+
+priv fn sample_trace() -> Trace {
+    Trace {
+        id: 7i64,
+        created_at_ms: 1_767_000_000_000i64,
+        provider: "openai",
+        model: "gpt-4o",
+        endpoint: "/v1/chat/completions",
+        method: "POST",
+        status_code: 200i64,
+        is_stream: true,
+        ttft_ms: 120i64,
+        latency_ms: 340i64,
+        input_tokens: 1000i64,
+        output_tokens: 500i64,
+        cached_tokens: 200i64,
+        cost_micro_usd: 7250i64,
+        cost_usd: "0.007250",
+        session_id: "sess-1",
+        request_headers_json: "{\"Authorization\":\"[REDACTED]\"}",
+        request_body: "{\"messages\":[{\"content\":\"key sk-abc1234567890, comma, and \\\"quotes\\\"\\nnext line\"}]}",
+        response_body: "line one\nline two, \"quoted\"",
+        error_message: "token xai-verysecretkey123 rejected",
+        source: "proxy",
+        otel_trace_id: "4bf92f3577b34da6a3ce929d0e0e4736",
+        span_id: "00f067aa0ba902b7",
+        span_name: "agent.run",
+    }
+}
+
+test "export: csv escaping quotes commas and newlines" {
+    assert csv_escape("plain") == "plain"
+    assert csv_escape("a,b") == "\"a,b\""
+    assert csv_escape("say \"hi\"") == "\"say \"\"hi\"\"\""
+    assert csv_escape("line1\nline2") == "\"line1\nline2\""
+    assert csv_escape("cr\rhere") == "\"cr\rhere\""
+}
+
+test "export: csv row is redacted with exact decimal cost" {
+    let row = export_csv_row(sample_trace())
+    let header_count = CSV_HEADER.split(",").len()
+    let expected_cols = 24u64
+    assert header_count == expected_cols
+    assert row.contains("\"0.007250\"") == false
+    assert row.contains(",0.007250,sess-1,proxy,")
+    assert row.contains("[REDACTED]")
+    assert !row.contains("sk-abc1234567890")
+    assert !row.contains("xai-verysecretkey123")
+    assert row.contains("\"line one\nline two, \"\"quoted\"\"\"")
+    assert row.starts_with("7,1767000000000,openai,gpt-4o,/v1/chat/completions,POST,200,true,120,340,1000,500,200,7250,0.007250,sess-1,proxy,")
+    assert row.contains("4bf92f3577b34da6a3ce929d0e0e4736")
+    assert row.contains("agent.run")
+}
+
+test "export: csv header matches row field count" {
+    let header = CSV_HEADER.split(",")
+    assert header[0] == "id"
+    assert header[14] == "cost_usd"
+    assert header[23] == "response_body"
+    assert header.len() == 24u64
+}
+
+test "export: jsonl line is valid redacted json with exact cost" {
+    let line = export_jsonl_line(sample_trace())
+    assert !line.contains("\n")
+    assert !line.contains("sk-abc1234567890")
+    assert !line.contains("xai-verysecretkey123")
+    assert line.contains("[REDACTED]")
+    assert line.contains("\"cost_usd\":\"0.007250\"")
+    assert line.contains("\"cost_micro_usd\":7250")
+    let decoded: Trace = std.json.decode<Trace>(line) ?? Trace {}
+    assert decoded.id == 7i64
+    assert decoded.cost_usd == "0.007250"
+    assert decoded.is_stream
+    assert decoded.model == "gpt-4o"
+    assert decoded.request_body.contains("[REDACTED]")
+}
+
+test "export: parse_export_args handles filters limit format and out" {
+    let args: Vec<str> = ["export", "--format", "csv", "--provider=anthropic", "--model", "claude-sonnet-4-5", "--source", "proxy", "--limit=25", "--db", "/tmp/x.db", "--out", "/tmp/out.csv"]
+    let opts = parse_export_args(args, "/default.db")
+    assert opts.ok
+    assert opts.format == "csv"
+    assert opts.provider == "anthropic"
+    assert opts.model == "claude-sonnet-4-5"
+    assert opts.source == "proxy"
+    assert opts.limit == 25u64
+    assert opts.db_path == "/tmp/x.db"
+    assert opts.out_path == "/tmp/out.csv"
+}
+
+test "export: parse_export_args defaults and rejects invalid values" {
+    let plain: Vec<str> = ["export"]
+    let d = parse_export_args(plain, "/home/u/.tracecask/traces.db")
+    assert d.ok
+    assert d.format == "jsonl"
+    assert d.db_path == "/home/u/.tracecask/traces.db"
+    assert d.limit == 1000u64
+    assert d.provider == ""
+    assert d.out_path == ""
+    let bad_fmt: Vec<str> = ["export", "--format", "xml"]
+    let e1 = parse_export_args(bad_fmt, "/d.db")
+    assert !e1.ok
+    assert e1.error.contains("--format")
+    let bad_lim: Vec<str> = ["export", "--limit", "0"]
+    let e2 = parse_export_args(bad_lim, "/d.db")
+    assert !e2.ok
+    let bad_num: Vec<str> = ["export", "--limit", "abc"]
+    let e3 = parse_export_args(bad_num, "/d.db")
+    assert !e3.ok
+    let unknown: Vec<str> = ["export", "--bogus"]
+    let e4 = parse_export_args(unknown, "/d.db")
+    assert !e4.ok
+    assert e4.error.contains("--bogus")
+}
+
+test "export: parse_tail_args handles url db count" {
+    let a: Vec<str> = ["tail", "--url", "http://127.0.0.1:9999", "--count=3"]
+    let t1 = parse_tail_args(a, "/d.db", "http://127.0.0.1:4318")
+    assert t1.ok
+    assert t1.url == "http://127.0.0.1:9999"
+    assert t1.count == 3u64
+    assert !t1.has_db
+    let b: Vec<str> = ["tail", "--db=/tmp/t.db", "--count", "1"]
+    let t2 = parse_tail_args(b, "/d.db", "http://127.0.0.1:4318")
+    assert t2.ok
+    assert t2.has_db
+    assert t2.db_path == "/tmp/t.db"
+    assert t2.count == 1u64
+    let c: Vec<str> = ["tail", "--count", "-1"]
+    let t3 = parse_tail_args(c, "/d.db", "http://127.0.0.1:4318")
+    assert !t3.ok
+}
+
+test "export: tail line has timestamp provider status latency tokens and exact cost" {
+    let line = format_tail_line(sample_trace())
+    assert line.starts_with("09:20:00 openai/gpt-4o status=200")
+    assert line.contains("ttft=120ms")
+    assert line.contains("latency=340ms")
+    assert line.contains("tokens=1000/500")
+    assert line.contains("cost=$0.007250")
+    assert line.contains("stream")
+    assert line.contains("span=agent.run")
+    assert !line.contains("xai-verysecretkey123")
+    assert !line.contains("\n")
+}
