@@ -982,6 +982,18 @@ def main() -> int:
             inst = subprocess.run(["sh", "install.sh"], capture_output=True, text=True, cwd=str(ROOT), env=install_env, timeout=90)
             check(inst.returncode == 0, f"install.sh verifies SHA-256 and installs ({inst.stderr.strip()[-300:]})")
             installed_bin = tmpdir / "install-bin" / "tracecask"
+            _dbg_dir = tmpdir / "install-bin"
+            _dbg = {
+                "stdout": inst.stdout[-800:],
+                "stderr": inst.stderr[-800:],
+                "dir_exists": _dbg_dir.exists(),
+                "dir_listing": sorted(p.name for p in _dbg_dir.iterdir()) if _dbg_dir.exists() else None,
+                "bin_exists": installed_bin.exists(),
+                "bin_mode": oct(installed_bin.stat().st_mode) if installed_bin.exists() else None,
+                "home_local_bin": sorted(p.name for p in (pathlib.Path.home() / ".local" / "bin").iterdir()) if (pathlib.Path.home() / ".local" / "bin").exists() else None,
+                "tmpdir": str(tmpdir),
+            }
+            print("INSTALL DEBUG", json.dumps(_dbg), flush=True)
             check(installed_bin.exists() and os.access(installed_bin, os.X_OK), "install.sh installs an executable tracecask binary")
             inst_ver = subprocess.run([str(installed_bin), "version"], capture_output=True, text=True, timeout=15)
             check(inst_ver.returncode == 0 and inst_ver.stdout.strip() == f"tracecask {version}", "installed binary passes tracecask version")
