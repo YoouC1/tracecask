@@ -1,6 +1,6 @@
 # TraceCask
 
-**The single-binary, zero-Docker local studio for LLM & AI agent traces, exact token costs, spend guardrails, and prompt replay — built in Blood `0.0.26`.**
+**The single-binary, zero-Docker local studio for LLM & AI agent traces, exact token costs, spend guardrails, and prompt replay — built in Blood `0.0.27`.**
 
 Self-hosting Langfuse requires **7 Docker containers and 16 GiB RAM** minimum. **TraceCask** replaces that entire local stack with **one native binary (<8 MB) using ~6 MB RAM idle** and a single local SQLite file.
 
@@ -16,7 +16,7 @@ irm https://raw.githubusercontent.com/YoouC1/tracecask/main/install.ps1 | iex
 # Homebrew (formula in Formula/tracecask.rb)
 brew install --formula ./Formula/tracecask.rb
 
-# From source (Blood 0.0.26)
+# From source (Blood 0.0.27)
 blood build tracecask.main --opt 3 -o ./tracecask
 ```
 
@@ -243,7 +243,7 @@ SQLite schema upgrades are additive and automatic: opening an older database add
 - `scripts/package-release.sh` builds with `--opt 3`, writes `dist/tracecask-<version>-linux-x86_64.tar.gz` and `dist/SHA256SUMS.txt`, and verifies the checksum.
 - `install.sh` / `install.ps1` install verified release binaries on Linux, macOS, and Windows.
 - `Formula/tracecask.rb` is the Homebrew formula template.
-- `.github/workflows/ci.yml` and `.github/workflows/release.yml` run the full gate suite on Blood `0.0.26` and publish tagged releases with `SHA256SUMS.txt`.
+- `.github/workflows/ci.yml` and `.github/workflows/release.yml` run the full gate suite on Blood `0.0.27` and publish tagged releases with `SHA256SUMS.txt`.
 
 ## Documentation
 

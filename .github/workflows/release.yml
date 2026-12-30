@@ -15,12 +15,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Blood 0.0.26
+      - name: Install Blood 0.0.27
         run: |
           curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
           sh install.sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-          "$HOME/.blood/bin/blood" toolchain install 0.0.26
+          "$HOME/.blood/bin/blood" toolchain install 0.0.27
 
       - name: Verify
         run: |
