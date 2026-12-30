@@ -20,6 +20,8 @@ brew install --formula ./Formula/tracecask.rb
 blood build tracecask.main --opt 3 -o ./tracecask
 ```
 
+**Platform note:** upstream HTTPS uses Blood's `tls.openssl` backend (OpenSSL 3), which is Linux-only today, so the published `v0.4.0` binary targets Linux x86_64 and dynamically links the system `libssl.so.3` / `libcrypto.so.3` (preinstalled on mainstream distributions). Building from source needs `libssl-dev` (Debian/Ubuntu) or the equivalent OpenSSL 3 development package. The macOS and Windows installer paths above are prepared for later releases and have no `v0.4.0` assets yet.
+
 The shell installer detects OS/architecture, downloads the release archive, verifies its SHA-256 checksum from `SHA256SUMS.txt`, installs to `~/.local/bin` (override with `TRACECASK_INSTALL_DIR`), and runs `tracecask version`. Point `TRACECASK_RELEASE_BASE_URL` at any directory hosting the release assets to install offline or from a mirror.
 
 ## Quick Start
